@@ -328,6 +328,7 @@ siges i loggen ved opstart.
 | `entity_predbat_plan` | `predbat.plan_html` | Predbats plan. Vi læser `raw.rows`, den strukturerede udgave — ikke HTML-tabellen |
 | `entity_inverter_loss`, `entity_battery_loss`, `entity_battery_loss_discharge` | Predbats tre `input_number` | Tabene ind i og ud af batteriet, læst fra Predbat så de kun står ét sted. Tilsammen 0,832 hele vejen rundt. Svarer de ikke, gælder `prices.py`s egne tal |
 | `pellet_*` | 2,88 kr/kg, 4,8 kWh/kg, 85 % | Pillefyrets pris pr. kWh varme |
+| `pellet_stop_temp` | 65 | Pillefyret stopper når tank A's midterste føler når det her. Prognosen til Predbat regner med det lager en brænding efterlader |
 | `pellet_wear_kr_per_kwh` | 0,05 | Tillæg pr. kWh pillevarme ud over brændslet — aske, sække, slid. Modstykket til `hp_wear_kr_per_kwh`, så pillefyret ikke vinder for tidligt |
 | `source_hysteresis` | 0,05 | Så valget ikke vipper frem og tilbage på nogle ører |
 | `hp_wear_kr_per_kwh` | 0,15 | At køre varmepumpen koster noget ud over strømmen. Tallet kommer fra den ukoblede `v4`-node, hvor det var en konstant — her kan det efterprøves |
@@ -404,6 +405,34 @@ styringen slået fra, bag projektionen og når add-on'en stopper, er
 prognosen **varmepumpe overalt**: mangler pumpen i Predbats plan, sælges
 batteriet tomt; står den der for meget, koster det et hold på næsten
 ingenting.
+
+**Lageret flytter strømmen i tid.** Huset trækker jævnt fra tankene, men
+pumpen bruger først strøm når de skal fyldes. Efter en pillefyrsbrænding gik
+der typisk 4-6 timer, før kompressoren startede. Prognosen fører derfor
+regnskab fra det målte lager (kun når alle tanke svarer), og grænserne er
+anlæggets egne, ikke faste tal:
+
+- **Tøm.** Pumpen står stille så længe lageret kan levere det fremløb
+  varmekurven beder om ved udsigtens temperatur. Det er samme regel som til
+  varmt vand: står top og midt i en tank på fremløbet, kan tanken give ned
+  til referencen, ellers kun det der ligger over. Kun 80 % af det regnes
+  med, fordi for lidt varmepumpe i prognosen er den dyre fejl.
+- **Fyld.** Derefter kører pumpen med sin målte ydelse, til hele lageret står
+  på fremløbet plus `hp_flow_offset` - halvtime for halvtime, for fremløbet
+  følger udetemperaturen.
+- **Jævnt.** Bagefter er det behov ÷ COP.
+
+Varmt vand kan kun tages fra den varme del; mangler den, starter pumpen
+alligevel. Brænder pillefyret (`entity_boiler_power`), regnes lageret som det
+står når fyret stopper: tank A's top og midt på `pellet_stop_temp`, 65 °C. En
+opladningsbloks varme lægges i lageret, så den ikke også tælles som behov ÷
+COP bagefter. Sensoren viser startpunktet i attributten `lager`.
+
+Pillefyret starter efter behov ligesom pumpen og brænder mindst en time. I en
+pillefyrhalvtime trækker huset derfor stadig fra lageret, og prognosen tæller
+kun standby. Løber lageret tør, brænder fyret, og lageret står derefter som
+efter et stop på `pellet_stop_temp`. En kort periode på pillefyr flytter
+derfor ingenting, så længe lageret rækker, og en brænding udskyder pumpen.
 
 UVR'ens dagsforbrug nulstilles kl. 23:57; `utility_meter`-hjælperen fanger
 nulstillingen og nulstiller selv kl. 00, så Predbat ser én ren nulstilling.

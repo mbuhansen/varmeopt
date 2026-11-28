@@ -77,7 +77,7 @@ from .prices import (
 from .solar import SUSPICIOUS, DayTracker, SolarModel
 from .store import Store
 from .standby import StandbyTest
-from .tank import Buffer, Tank
+from .tank import WH_PER_LITER_K, Buffer, Tank
 from .usage import Usage
 from .web import WebUI
 
@@ -863,7 +863,7 @@ class Varmeopt:
             outdoor_at=lambda m: outdoor_temp if m == 0 else self._temperature_at(m),
         )
         self._update_vp_forecast(
-            projection, command, prices, balance, lookup, outdoor_temp
+            projection, command, prices, balance, lookup, outdoor_temp, store, hot_kwh
         )
 
         self.status.update(
@@ -2684,6 +2684,8 @@ class Varmeopt:
         balance: Any,
         lookup: Any,
         outdoor_temp: float | None,
+        store: Buffer | None = None,
+        hot_kwh: float | None = None,
     ) -> None:
         """Regn prognosen til Predbat - se vpforecast.py.
 
@@ -2733,6 +2735,7 @@ class Varmeopt:
             charge_window=window,
             charge_kw=self.charge_rate.effective_kw,
             shares=self.vp_memory.shares(),
+            **self._vp_store(store, balance, outdoor_temp),
         )
         self._vp_inputs = inputs
         self.vp_forecast = vpforecast.build(inputs)
@@ -2740,10 +2743,86 @@ class Varmeopt:
         self.status["vp_forecast"] = {
             "kilde": forecast.reason,
             "24t_kwh": round(forecast.kwh_within(24), 2),
+            "lager": forecast.store_note,
             "halvtimer": [
                 [int((at - base) / 60), source, round(kwh, 3)]
                 for at, source, kwh in forecast.slots[:48]
             ],
+        }
+
+    def _vp_store(
+        self, store: Buffer | None, balance: Any, outdoor_temp: float | None
+    ) -> dict[str, Any]:
+        """Lageret som prognosen skal regne med - se ``vpforecast._Ledger``.
+
+        Kun når alle tankene svarer: en tavs tank halverer summen, og så ville
+        prognosen tro pumpen skulle starte straks. Grænserne er anlæggets egne:
+        kreditten er det lageret kan give mens det stadig leverer varmekurvens
+        fremløb (samme regel som til varmt vand - står top og midt på
+        fremløbet, kan tanken give ned til referencen), og pumpen fylder til
+        hele lageret står på fremløbet plus ``hp_flow_offset``.
+
+        Brænder pillefyret, regnes alt på lageret som det står når fyret
+        stopper: tank A's top og midt på ``pellet_stop_temp``. Det samme lager
+        går med som ``boiler_after``, så prognosen kan lade fyret brænde i en
+        pillefyrperiode, når lageret løber tør. Resten af tankene står som nu -
+        efter en tømning er de koldere, så kreditten er snarere for stor end
+        for lille, men det er tank A fyret fylder.
+        """
+        if store is None:
+            return {}
+        reference = store.reference
+        flow_now = self.curve.predict(outdoor_temp) if outdoor_temp is not None else None
+        if flow_now is None:
+            return {}
+        note = f"lager {store.stored_kwh:.1f} kWh"
+        stop = self.options.pellet_stop_temp
+        after = replace(
+            store,
+            tanks=tuple(
+                replace(
+                    t,
+                    top=max(t.top, stop) if t.top is not None else stop,
+                    mid=max(t.mid, stop) if t.mid is not None else stop,
+                )
+                if t.name == "A"
+                else t
+                for t in store.tanks
+            ),
+        )
+        burning = (
+            balance is not None
+            and balance.boiler_kw is not None
+            and math.isfinite(balance.boiler_kw)
+            and balance.boiler_kw > vpforecast.BOILER_BURNING_KW
+        )
+        dhw = (self.options.dhw_usable_temp, self.options.dhw_return_temp)
+        boiler_after = (
+            after.stored_kwh,
+            after.hot_water_kwh(flow_now, reference),
+            after.hot_water_kwh(*dhw),
+        )
+        if burning:
+            store = after
+            note += f", pillefyret brænder - regnet til {stop:.0f}° i tank A: {store.stored_kwh:.1f}"
+
+        kwh_per_k = sum(t.liters for t in store.measured) * WH_PER_LITER_K / 1000
+        offset = self.options.hp_flow_offset
+
+        def fill_to(minutes: int) -> float | None:
+            temp = outdoor_temp if minutes == 0 else self._temperature_at(minutes)
+            flow = self.curve.predict(temp) if temp is not None else None
+            if flow is None:
+                return None
+            return kwh_per_k * max(0.0, flow + offset - reference)
+
+        return {
+            "stored_kwh": store.stored_kwh,
+            "credit_kwh": store.hot_water_kwh(flow_now, reference),
+            "hot_kwh": store.hot_water_kwh(*dhw),
+            "fill_to_kwh_at": fill_to,
+            "store_note": note,
+            "boiler_after": boiler_after,
         }
 
     async def _publish_vp_forecast(
@@ -2772,6 +2851,7 @@ class Varmeopt:
                 "kilde": forecast.reason,
                 "varmepumpe_halvtimer_24t": on_vp,
                 "varmepumpe_andel_24t": round(vp_share, 2),
+                "lager": forecast.store_note or None,
                 "note": "varmepumpens forventede strøm de næste 24 t; "
                 "Predbat læser attributten external",
             },

@@ -34,6 +34,29 @@ gang - den 22. november gik døgnsummen fra 1,7 til 24,6 kWh på fem kvarter.
 Prognosen svingede mest dér hvor valget var mindst værd. Nu flytter et lille
 prisryk prognosen lidt, og rundgangen med Predbat forstærker sig svagere.
 
+**Lageret.** Huset trækker jævnt fra tankene, men varmepumpen bruger først
+strøm når de skal fyldes op igen. Gennemgangen den 28. november: efter et
+skift fra pillefyr til varmepumpe gik der typisk 4-6 timer, før kompressoren
+startede - pillefyret brænder 2-3 timer og efterlader 18-32 kWh i lageret,
+også når beslutningen kun stod på pillefyr i en time. Prognosen lagde
+strømmen i den første halvtime. Derfor fører den nu regnskab med lageret fra
+det målte indhold. Grænserne er ikke faste tal men anlæggets egne: pumpen
+starter når lageret ikke længere kan levere det fremløb varmekurven beder
+om, og den fylder indtil hele lageret står på det fremløb plus det pumpen
+kører over setpunktet. Først tømmes lageret (kun standby), så fyldes det med
+pumpens målte ydelse, og derefter er det behov ÷ COP. Brænder pillefyret
+lige nu, regnes lageret som det står når fyret stopper: tank A's top og midt
+på ``pellet_stop_temp``. Uden en måling af hele lageret er det som før: behov
+÷ COP fra første halvtime.
+
+**Pillefyret starter også efter behov.** Det tænder ikke fordi kilden skifter,
+men når tankene kalder - præcis som varmepumpen - og det brænder mindst en
+time og til tank A's midterste føler står på ``pellet_stop_temp``. I en
+pillefyrhalvtime trækker huset derfor stadig fra lageret; først når det løber
+tør, brænder fyret, og så står lageret fyldt bagefter. En kort periode på
+pillefyr flytter dermed ingenting så længe lageret rækker, og en brænding
+udskyder varmepumpen bagefter.
+
 **Fejl er skæve.** Mangler varmepumpen i Predbats prognose, sælger Predbat
 batteriet tomt, og så kører pumpen på genkøbt strøm. Står den der for
 meget, holder Predbat lidt for meget tilbage, og det koster næsten intet.
@@ -70,6 +93,13 @@ FORECAST_BAND = 0.10
 # fordi fejlene er skæve (se ovenfor), og fordi varmepumpen er den kilde der
 # foretrækkes: pillefyret kræver at der købes og bæres piller.
 MID_SHARE = 0.7
+
+# Pillefyrets målte ydelse over den her regnes som en brænding i gang.
+BOILER_BURNING_KW = 2.0
+# Kun så stor en del af lageret over starttærsklen regnes som kredit. En
+# prognose der tror lageret rækker længere end det gør, siger for lidt
+# varmepumpe - og det er den dyre retning: Predbat sælger batteriet tomt.
+CREDIT_SHARE = 0.8
 
 # Kendes COP'en slet ikke, regnes der med den her. Det er et skøn, men et
 # forsigtigt et: hellere for meget strøm i Predbats plan end for lidt.
@@ -209,6 +239,22 @@ class Inputs:
     # Varmepumpens andel pr. halvtime - se ``SourceMemory.shares``. Mangler
     # en halvtime, gælder kilden: 1 på varmepumpe, 0 på pillefyr.
     shares: dict[float, float] | None = None
+    # Lageret nu - kun når alle tankene svarer. ``stored_kwh`` er varmen over
+    # referencen, ``credit_kwh`` det lageret kan give mens det stadig leverer
+    # varmekurvens fremløb, ``hot_kwh`` den del der kan lade
+    # varmtvandsbeholderen. Brænder pillefyret, er de tre regnet på lageret
+    # som det står når fyret stopper.
+    stored_kwh: float | None = None
+    credit_kwh: float | None = None
+    hot_kwh: float | None = None
+    # Hvad ``stored_kwh`` er, når hele lageret står på det fremløb pumpen
+    # fylder til - om så mange minutter, for fremløbet følger udetemperaturen.
+    fill_to_kwh_at: Callable[[int], float | None] | None = None
+    store_note: str = ""
+    # Lageret efter en pillefyrsbrænding: (lager, kredit, varmt vand) med tank
+    # A's top og midt på ``pellet_stop_temp``. Uden den rører
+    # pillefyrhalvtimer ikke lageret.
+    boiler_after: tuple[float, float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -218,6 +264,8 @@ class Forecast:
     start: float
     slots: list[tuple[float, str, float]]
     reason: str
+    # Hvad lagerregnskabet startede fra - til sensoren og web-siden.
+    store_note: str = ""
 
     def external(self) -> list[dict[str, Any]]:
         """PredHeats format: kumuleret kWh fra nu, ét punkt pr. halvtime."""
@@ -245,11 +293,15 @@ def build(inputs: Inputs) -> Forecast:
     en opladningsblok blokkens egen ladeeffekt ÷ lade-COP; på pillefyr kun
     standby. Den halvtime vi står i, regnes kun fra nu, og med det målte
     elforbrug når det kendes.
+
+    Er lageret målt, flyttes strømmen derhen hvor pumpen faktisk kører - se
+    ``_Ledger``.
     """
     base = math.floor(inputs.now / SLOT_SECONDS) * SLOT_SECONDS
     elapsed = (inputs.now - base) / SLOT_SECONDS
     slots: list[tuple[float, str, float]] = []
     reason = "projektionen" if inputs.acting else "tilbagefald: styringen er ikke koblet til"
+    ledger = _Ledger.start(inputs) if inputs.acting else None
     for index in range(HORIZON_SLOTS):
         at = base + index * SLOT_SECONDS
         minutes = index * SLOT_MINUTES
@@ -257,20 +309,167 @@ def build(inputs: Inputs) -> Forecast:
         share = 1.0 if source == VP else 0.0
         if inputs.acting and inputs.shares and index > 0:
             share = inputs.shares.get(at, share)
-        kwh = _slot_kwh(inputs, at, minutes, share)
-        if index == 0:
-            remaining = max(0.0, 1.0 - elapsed)
-            if _finite(inputs.hp_power_kw):
-                kwh = max(inputs.hp_power_kw, STANDBY_KW) * SLOT_MINUTES / 60
-            kwh *= remaining
+        fraction = max(0.0, 1.0 - elapsed) if index == 0 else 1.0
+        if ledger is not None:
+            kwh = ledger.step(inputs, at, minutes, share, fraction)
+        else:
+            kwh = _slot_kwh(inputs, at, minutes, share) * fraction
+        if index == 0 and _finite(inputs.hp_power_kw):
+            kwh = max(inputs.hp_power_kw, STANDBY_KW) * SLOT_MINUTES / 60 * fraction
         slots.append((at, source, kwh))
-    return Forecast(start=inputs.now, slots=slots, reason=reason)
+    note = ledger.note if ledger is not None else ""
+    return Forecast(start=inputs.now, slots=slots, reason=reason, store_note=note)
+
+
+@dataclass
+class _Ledger:
+    """Lagerets regnskab hen over prognosen: tøm, fyld, glat.
+
+    ``drain``: huset tager fra lageret, og pumpen står stille - kun standby -
+    indtil kreditten er brugt: det lageret kan give mens det stadig leverer
+    varmekurvens fremløb. Varmt vand kan kun tages fra den varme del;
+    mangler den, starter pumpen alligevel (``Planner._shortfall``'s to spor).
+    ``fill``: lageret kan ikke længere levere fremløbet, og pumpen kører med
+    sin målte ydelse indtil hele lageret står på det den fylder til. ``steady``: derefter behov ÷ COP som før -
+    cyklussernes fase kan ikke forudsiges så langt frem, så de regnes jævnt.
+
+    Pillefyr-halvtimer rører ikke lageret: fyret dækker huset. At et pillefyr
+    også *fylder* lageret i en planlagt halvtime, regnes ikke med - et stræk
+    på én halvtime der dukker op eller forsvinder, ville flytte 4-5 kWh og
+    stramme rundgangen med Predbat.
+    """
+
+    level: float
+    hot: float
+    credit: float
+    phase: str
+    note: str
+
+    @classmethod
+    def start(cls, inputs: Inputs) -> "_Ledger | None":
+        if not _finite(inputs.stored_kwh) or not _finite(inputs.credit_kwh):
+            return None
+        level = max(0.0, float(inputs.stored_kwh))
+        hot = max(0.0, float(inputs.hot_kwh)) if _finite(inputs.hot_kwh) else 0.0
+        credit = CREDIT_SHARE * max(0.0, float(inputs.credit_kwh))
+        note = inputs.store_note or f"lager {level:.1f} kWh"
+        running = _finite(inputs.hp_power_kw) and inputs.hp_power_kw > STANDBY_KW * 3
+        if running and credit <= 0:
+            return cls(level, hot, 0.0, "fill", note + ", pumpen kører")
+        if credit <= 0:
+            return cls(level, hot, 0.0, "fill", note)
+        return cls(level, hot, credit, "drain", note + f", kredit {credit:.1f} kWh")
+
+    @staticmethod
+    def _target(inputs: Inputs, minutes: int) -> float | None:
+        fill_to = inputs.fill_to_kwh_at
+        target = fill_to(minutes) if fill_to is not None else None
+        return float(target) if _finite(target) else None
+
+    def step(
+        self, inputs: Inputs, at: float, minutes: int, share: float, fraction: float
+    ) -> float:
+        hours = SLOT_MINUTES / 60 * fraction
+        standby = STANDBY_KW * hours
+        cop = _first(inputs.cop_at(minutes) if minutes else None, inputs.cop_now, FALLBACK_COP)
+        charge_cop = _first(inputs.charge_cop_at(minutes), cop)
+        demand = max(0.0, _first(inputs.demand_kw_at(minutes), inputs.fallback_demand_kw, 0.0))
+        vessel = inputs.vessel_kwh(at, SLOT_MINUTES / 60)
+        vessel = max(0.0, vessel) * fraction if _finite(vessel) else 0.0
+        space = demand * hours
+
+        window = inputs.charge_window
+        if window is not None and window[0] <= minutes < window[1] and _finite(inputs.charge_kw):
+            # Blokkens varme går i lageret. Bagefter står den som kredit,
+            # ikke som behov ÷ COP oven i blokken - så tælles den ikke to gange.
+            heat = inputs.charge_kw * hours
+            self.level = max(0.0, self.level + heat - space - vessel)
+            self.hot = max(0.0, self.hot + heat - space - vessel)
+            # Kun varmen over det pumpen ellers fylder til, står som kredit:
+            # resten ville den alligevel have lagt der.
+            target = self._target(inputs, minutes)
+            if target is not None and self.level > target:
+                self.phase = "drain"
+                self.credit = CREDIT_SHARE * (self.level - target)
+            return max(heat / charge_cop, standby)
+
+        share = min(1.0, max(0.0, share))
+        if share < 0.5 and inputs.boiler_after is not None:
+            return self._pellet(inputs, share, space, vessel, cop, charge_cop, standby)
+        if share <= 0:
+            return standby
+        space *= share
+        vessel *= share
+
+        if self.phase == "drain":
+            from_hot = min(vessel, self.hot)
+            self.hot -= from_hot
+            dhw_vp = vessel - from_hot
+            take = min(space + from_hot, self.credit)
+            self.credit -= take
+            self.level = max(0.0, self.level - take)
+            uncovered = space + from_hot - take
+            if self.credit <= 1e-9:
+                self.phase = "fill"
+            return max(uncovered / cop + dhw_vp / charge_cop, standby)
+
+        target = self._target(inputs, minutes) if self.phase == "fill" else None
+        if target is not None and _finite(inputs.charge_kw) and inputs.charge_kw > 0:
+            heat = max(inputs.charge_kw * hours * share, space + vessel)
+            self.level += heat - space - vessel
+            if self.level >= target:
+                self.phase = "steady"
+            dhw_part = min(vessel, heat)
+            return max(dhw_part / charge_cop + (heat - dhw_part) / cop, standby)
+
+        self.phase = "steady"
+        return max(space / cop + vessel / charge_cop, standby)
+
+    def _pellet(
+        self,
+        inputs: Inputs,
+        share: float,
+        space: float,
+        vessel: float,
+        cop: float,
+        charge_cop: float,
+        standby: float,
+    ) -> float:
+        """En halvtime på pillefyr: huset tager fra lageret, og fyret brænder
+        først når det løber tør - for rumvarme eller for varmt vand.
+
+        Varmepumpens del er den andel det tætte løb giver den, og den bruger
+        kun strøm hvis lageret faktisk mangler varme.
+        """
+        if self.phase == "drain":
+            from_hot = min(vessel, self.hot)
+            self.hot -= from_hot
+            take = min(space + from_hot, self.credit)
+            self.credit -= take
+            self.level = max(0.0, self.level - take)
+            if self.credit > 1e-9 and vessel - from_hot <= 1e-9:
+                return standby
+        vp = share * (space / cop + vessel / charge_cop)
+        level, credit, hot = inputs.boiler_after
+        self.level = max(0.0, level)
+        self.hot = max(0.0, hot)
+        self.credit = CREDIT_SHARE * max(0.0, credit)
+        self.phase = "drain" if self.credit > 0 else "fill"
+        return max(vp, standby)
 
 
 def fallback(inputs: Inputs) -> Forecast:
     """Varmepumpe overalt - når varmeopt ikke står inde for andet."""
     forecast = build(
-        replace(inputs, acting=False, charge_window=None, hp_power_kw=None, shares=None)
+        replace(
+            inputs,
+            acting=False,
+            charge_window=None,
+            hp_power_kw=None,
+            shares=None,
+            stored_kwh=None,
+            credit_kwh=None,
+        )
     )
     return Forecast(forecast.start, forecast.slots, "tilbagefald: add-on'en er stoppet")
 

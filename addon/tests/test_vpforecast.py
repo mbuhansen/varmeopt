@@ -7,6 +7,7 @@ from pathlib import Path
 
 from varmeopt import vpforecast
 from varmeopt.vpforecast import (
+    CREDIT_SHARE,
     FORECAST_BAND,
     HORIZON_SLOTS,
     MID_SHARE,
@@ -232,6 +233,212 @@ class TightRaceTest(unittest.TestCase):
         forecast = build(inputs(sources={slot: VP}, shares={slot: 0.0}, acting=False))
 
         self.assertGreater(forecast.slots[1][2], STANDBY_KW * 0.5)
+
+
+class StoreLedgerTest(unittest.TestCase):
+    """Lageret: huset brænder det af først, så fylder pumpen, så jævnt.
+
+    Rammen er ``inputs()``: behov 3 kW, COP 4. Her uden beholder, så kun
+    rumvarmen tæller. Pumpen fylder med 8 kW til ``FILL_TO`` kWh.
+    """
+
+    FILL_TO = 14.0
+
+    def ledger(self, **over):
+        base = dict(
+            vessel_kwh=lambda at, hours: 0.0,
+            charge_kw=8.0,
+            hot_kwh=10.0,
+            fill_to_kwh_at=lambda m: self.FILL_TO,
+        )
+        base.update(over)
+        return build(inputs(**base))
+
+    def test_a_full_store_is_burnt_off_before_the_pump_starts(self):
+        # 20/11 kl. 00: 3,5 kWh i de første tre timer, målt 0. Lageret stod
+        # fyldt af pillefyret, og pumpen startede først kl. 04.
+        forecast = self.ledger(stored_kwh=24.0, credit_kwh=15.0)
+
+        idle = int(CREDIT_SHARE * 15.0 / (3.0 * 0.5))
+        for index in range(1, idle):
+            self.assertAlmostEqual(forecast.slots[index][2], STANDBY_KW * 0.5, places=9)
+        self.assertGreater(forecast.slots[idle + 2][2], STANDBY_KW * 0.5)
+
+    def test_the_credit_is_what_the_store_delivers_at_the_flow_not_its_size(self):
+        # Samme kWh i lageret, men et lager der ikke kan levere fremløbet,
+        # starter pumpen med det samme.
+        lukewarm = self.ledger(stored_kwh=24.0, credit_kwh=0.0)
+
+        self.assertGreater(lukewarm.slots[1][2], STANDBY_KW * 0.5)
+
+    def test_a_store_that_cannot_deliver_draws_more_than_demand_over_cop(self):
+        # 26/11 om natten: lageret var tomt, pumpen skulle både varme og fylde.
+        forecast = self.ledger(stored_kwh=3.0, credit_kwh=0.0)
+        flat = 3.0 / 4.0 * 0.5
+
+        first = sum(kwh for _, _, kwh in forecast.slots[1:5])
+        self.assertGreater(first, 4 * flat)
+
+    def test_the_fill_stops_at_the_flow_the_curve_asks_for(self):
+        # Koldere vejr, højere fremløb, mere at fylde: pumpen kører længere.
+        mild = self.ledger(stored_kwh=3.0, credit_kwh=0.0, fill_to_kwh_at=lambda m: 10.0)
+        cold = self.ledger(stored_kwh=3.0, credit_kwh=0.0, fill_to_kwh_at=lambda m: 20.0)
+
+        self.assertGreater(cold.kwh_within(6), mild.kwh_within(6))
+        self.assertAlmostEqual(mild.slots[40][2], 3.0 / 4.0 * 0.5, places=9)
+
+    def test_hot_water_starts_the_pump_even_when_the_store_is_warm(self):
+        # 28/11 kl. 12: «der skal 2,7 kWh varmt vand, og lageret har 1,1» -
+        # pumpen startede med 14,7 kWh i lageret.
+        forecast = self.ledger(
+            stored_kwh=15.0, credit_kwh=8.0, hot_kwh=0.0, vessel_kwh=lambda at, hours: 0.9
+        )
+
+        self.assertAlmostEqual(forecast.slots[1][2], 0.9 / 3.0, places=9)
+
+    def test_pellet_half_hours_stay_standby_whatever_the_store(self):
+        slot = T0 + SLOT_SECONDS
+        forecast = self.ledger(stored_kwh=3.0, credit_kwh=0.0, sources={slot: PELLET})
+
+        self.assertAlmostEqual(forecast.slots[1][2], STANDBY_KW * 0.5, places=9)
+
+    def test_a_charge_block_is_not_counted_twice(self):
+        # Blokkens varme står i lageret bagefter - ikke behov ÷ COP oven i.
+        forecast = self.ledger(stored_kwh=self.FILL_TO, credit_kwh=0.0, charge_window=(30, 120))
+
+        self.assertAlmostEqual(forecast.slots[4][2], STANDBY_KW * 0.5, places=9)
+
+    def test_without_a_measured_store_nothing_changes(self):
+        with_none = build(inputs(stored_kwh=None, credit_kwh=None))
+        plain = build(inputs())
+
+        self.assertEqual(
+            [kwh for _, _, kwh in with_none.slots], [kwh for _, _, kwh in plain.slots]
+        )
+
+    def test_the_fallback_ignores_the_store(self):
+        forecast = fallback(
+            inputs(stored_kwh=30.0, credit_kwh=20.0, vessel_kwh=lambda at, hours: 0.0)
+        )
+
+        self.assertAlmostEqual(forecast.slots[1][2], 3.0 / 4.0 * 0.5, places=9)
+
+
+class PelletOnDemandTest(unittest.TestCase):
+    """Pillefyret starter efter behov ligesom varmepumpen: lageret tømmes også
+    på pillefyr, og først når det løber tør, brænder fyret og fylder."""
+
+    AFTER = (25.0, 15.0, 10.0)
+
+    def ledger(self, pellet_slots, **over):
+        sources = {T0 + i * SLOT_SECONDS: PELLET for i in pellet_slots}
+        base = dict(
+            vessel_kwh=lambda at, hours: 0.0,
+            charge_kw=8.0,
+            hot_kwh=10.0,
+            fill_to_kwh_at=lambda m: 14.0,
+            boiler_after=self.AFTER,
+            sources=sources,
+        )
+        base.update(over)
+        return build(inputs(**base))
+
+    @staticmethod
+    def first_draw(forecast):
+        return next(
+            i for i, (_, _, kwh) in enumerate(forecast.slots) if i > 0 and kwh > STANDBY_KW * 0.5 + 1e-9
+        )
+
+    def test_a_short_pellet_spell_drains_the_store_like_the_heat_pump_would(self):
+        # Fyret tænder ikke fordi kilden skifter. Rækker lageret, brænder det
+        # slet ikke, og huset har brugt af lageret imens - pumpen starter når
+        # den ville have gjort uden pillefyrperioden.
+        all_vp = self.ledger([], stored_kwh=20.0, credit_kwh=12.0)
+        spell = self.ledger([1, 2, 3], stored_kwh=20.0, credit_kwh=12.0)
+
+        self.assertEqual(self.first_draw(spell), self.first_draw(all_vp))
+        for index in (1, 2, 3):
+            self.assertAlmostEqual(spell.slots[index][2], STANDBY_KW * 0.5, places=9)
+
+    def test_a_pellet_spell_on_an_empty_store_burns_and_holds_off_the_pump(self):
+        # Lageret er tomt: fyret brænder til tank A's midt står på 65, og
+        # bagefter står varmepumpen stille mens den varme bruges.
+        spell = self.ledger([1, 2], stored_kwh=3.0, credit_kwh=0.0)
+        all_vp = self.ledger([], stored_kwh=3.0, credit_kwh=0.0)
+
+        idle = int(CREDIT_SHARE * self.AFTER[1] / (3.0 * 0.5))
+        for index in range(3, 3 + idle - 1):
+            self.assertAlmostEqual(spell.slots[index][2], STANDBY_KW * 0.5, places=9)
+        self.assertGreater(all_vp.slots[3][2], STANDBY_KW * 0.5)
+
+    def test_without_the_burn_state_pellet_stays_as_before(self):
+        forecast = self.ledger([1], stored_kwh=3.0, credit_kwh=0.0, boiler_after=None)
+
+        self.assertAlmostEqual(forecast.slots[1][2], STANDBY_KW * 0.5, places=9)
+        self.assertGreater(forecast.slots[2][2], STANDBY_KW * 0.5)
+
+
+class StoreFromPlantTest(unittest.TestCase):
+    """Lageret som cyklussen giver prognosen: anlæggets egne grænser."""
+
+    def setUp(self):
+        from types import SimpleNamespace
+
+        from tests.test_cycle import options
+        from varmeopt.__main__ import Varmeopt
+        from varmeopt.store import Store
+        from varmeopt.tank import Buffer, Tank
+
+        self.ns = SimpleNamespace
+        self.app = Varmeopt(options(), Store(Path(tempfile.mkdtemp(prefix="varmeopt-vp-"))))
+        self.app.curve.predict = lambda outdoor: 40.0
+        self.store = Buffer(
+            (Tank("A", 500, 50.0, 42.0, 31.0), Tank("B", 500, 36.0, 33.0, 30.0)),
+            30.0,
+            60.0,
+            90.0,
+            55.0,
+        )
+
+    def test_a_burning_boiler_counts_tank_a_as_filled_to_the_stop_temp(self):
+        # 21/11 kl. 17: fyret brændte, men pumpen startede først kl. 22. Fyret
+        # stopper når tank A's midterste føler når pellet_stop_temp.
+        cold = self.app._vp_store(self.store, self.ns(boiler_kw=0.0), 5.0)
+        burning = self.app._vp_store(self.store, self.ns(boiler_kw=15.0), 5.0)
+
+        stop = self.app.options.pellet_stop_temp
+        liters = 500 / 3 * 1.149 / 1000
+        lifted = ((stop - 50.0) + (stop - 42.0)) * liters
+        self.assertAlmostEqual(burning["stored_kwh"] - cold["stored_kwh"], lifted, places=6)
+        self.assertGreater(burning["credit_kwh"], cold["credit_kwh"])
+        self.assertIn("pillefyret brænder", burning["store_note"])
+
+    def test_the_credit_follows_the_flow_the_curve_asks_for(self):
+        self.app.curve.predict = lambda outdoor: 40.0
+        mild = self.app._vp_store(self.store, None, 5.0)
+        mild_target = mild["fill_to_kwh_at"](0)
+        self.app.curve.predict = lambda outdoor: 45.0
+        cold = self.app._vp_store(self.store, None, 5.0)
+        cold_target = cold["fill_to_kwh_at"](0)
+
+        self.assertGreater(mild["credit_kwh"], cold["credit_kwh"])
+        self.assertGreater(cold_target, mild_target)
+
+    def test_the_fill_target_is_the_whole_store_at_flow_plus_offset(self):
+        target = self.app._vp_store(self.store, None, 5.0)["fill_to_kwh_at"](0)
+
+        offset = self.app.options.hp_flow_offset
+        self.assertAlmostEqual(target, 1000 * 1.149 / 1000 * (40.0 + offset - 30.0), places=6)
+
+    def test_the_state_after_a_burn_is_always_handed_on(self):
+        cold = self.app._vp_store(self.store, self.ns(boiler_kw=0.0), 5.0)
+        burning = self.app._vp_store(self.store, self.ns(boiler_kw=15.0), 5.0)
+
+        self.assertEqual(cold["boiler_after"][0], burning["stored_kwh"])
+        self.assertGreater(cold["boiler_after"][1], cold["credit_kwh"])
+
+    def test_without_a_complete_store_there_is_no_ledger(self):
+        self.assertEqual(self.app._vp_store(None, None, 5.0), {})
 
 
 class ExternalFormatTest(unittest.TestCase):

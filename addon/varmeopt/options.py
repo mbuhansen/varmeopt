@@ -269,6 +269,10 @@ _DEFAULTS: dict[str, object] = {
     # fra bunden af tank 1, og ved kun at varme de første 500 L når lageret
     # hurtigere en brugbar temperatur. Nul slår kaskaden fra.
     "tank_cascade_temp": 55,
+    # Pillefyret stopper når tank A's midterste føler når det her - top og
+    # midt, to tredjedele af tanken, er så fyldt. Prognosen til Predbat regner
+    # med det lager en brænding efterlader (ejeren den 28. november).
+    "pellet_stop_temp": 65,
     # Hent nyeste kode fra master ved opstart. Slået fra som udgangspunkt:
     # det kører kode fra internettet uden et menneske imellem.
     # Pillefyret. Brændværdi og virkningsgrad som Node-RED regner med.
@@ -485,6 +489,7 @@ class Options:
     tank_max_temp: float
     tank_peak_temp: float
     tank_cascade_temp: float
+    pellet_stop_temp: float
 
     @property
     def tanks(self) -> tuple[tuple[str, str, str, str, str], ...]:
