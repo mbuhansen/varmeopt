@@ -371,14 +371,18 @@ class Logbook:
             self.recent = []
 
     def light(self, rows: int = 48) -> list[dict[str, Any]]:
-        """De sidste linjer uden planen og udsigten - til debug-filen.
+        """De sidste linjer uden planen, udsigten og VP-prognosen - til debug-filen.
 
-        Hele linjen er nogle kilobyte, fordi planen og udsigten står i den.
-        Debug-filen skal kunne sendes videre; filen i ``/data`` har resten.
+        Hele linjen er nogle kilobyte, fordi de tre står i den. Debug-filen
+        skal kunne sendes videre; filen i ``/data`` har resten.
         """
         out = []
         for row in self.recent[-rows:]:
-            seen = {k: v for k, v in (row.get("så") or {}).items() if k not in ("plan", "frem")}
+            seen = {
+                k: v
+                for k, v in (row.get("så") or {}).items()
+                if k not in ("plan", "frem", "vp_prognose")
+            }
             out.append({**row, "så": seen})
         return out
 

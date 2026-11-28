@@ -316,13 +316,10 @@ def build(inputs: Inputs) -> Forecast:
             kwh = _slot_kwh(inputs, at, minutes, share) * fraction
         if index == 0 and _finite(inputs.hp_power_kw):
             measured = max(inputs.hp_power_kw, STANDBY_KW) * SLOT_MINUTES / 60 * fraction
-            if ledger is not None:
-                cop = _first(inputs.cop_at(minutes) if minutes else None, inputs.cop_now, FALLBACK_COP)
-                if inputs.charge_window is not None:
-                    window = inputs.charge_window
-                    if window[0] <= minutes < window[1] and _finite(inputs.charge_kw):
-                        cop = _first(inputs.charge_cop_at(minutes), cop)
-                ledger.observe_measurement(inputs, minutes, cop, kwh, measured)
+            # Kun på varmepumpe: på pillefyr dækker fyret huset, og lageret
+            # efter en brænding står allerede i ``boiler_after``.
+            if ledger is not None and share >= 0.5:
+                ledger.observe(inputs, minutes, kwh, measured)
             kwh = measured
         slots.append((at, source, kwh))
     note = ledger.note if ledger is not None else ""
@@ -352,7 +349,6 @@ class _Ledger:
     credit: float
     phase: str
     note: str
-    boiler_burned: bool = False
 
     @classmethod
     def start(cls, inputs: Inputs) -> "_Ledger | None":
@@ -363,7 +359,12 @@ class _Ledger:
         credit = CREDIT_SHARE * max(0.0, float(inputs.credit_kwh))
         note = inputs.store_note or f"lager {level:.1f} kWh"
         running = _finite(inputs.hp_power_kw) and inputs.hp_power_kw > STANDBY_KW * 3
-        if running and credit <= 0:
+        # Pumpen fylder fra den starter, til lageret står på målet. Kører den
+        # under målet, er den midt i en opfyldning og fortsætter - også selv om
+        # lageret allerede kan levere fremløbet igen. Over målet kører den til
+        # noget andet (varmt vand), og lageret tømmes som ellers.
+        target = cls._target(inputs, 0)
+        if running and (credit <= 0 or (target is not None and level < target)):
             return cls(level, hot, 0.0, "fill", note + ", pumpen kører")
         if credit <= 0:
             return cls(level, hot, 0.0, "fill", note)
@@ -375,20 +376,29 @@ class _Ledger:
         target = fill_to(minutes) if fill_to is not None else None
         return float(target) if _finite(target) else None
 
+    @staticmethod
+    def _cops(inputs: Inputs, minutes: int) -> tuple[float, float]:
+        """COP'en for rumvarme og for opladning i halvtimen ``minutes`` frem."""
+        cop = _first(inputs.cop_at(minutes) if minutes else None, inputs.cop_now, FALLBACK_COP)
+        return cop, _first(inputs.charge_cop_at(minutes), cop)
+
+    @staticmethod
+    def _charging(inputs: Inputs, minutes: int) -> bool:
+        window = inputs.charge_window
+        return window is not None and window[0] <= minutes < window[1] and _finite(inputs.charge_kw)
+
     def step(
         self, inputs: Inputs, at: float, minutes: int, share: float, fraction: float
     ) -> float:
         hours = SLOT_MINUTES / 60 * fraction
         standby = STANDBY_KW * hours
-        cop = _first(inputs.cop_at(minutes) if minutes else None, inputs.cop_now, FALLBACK_COP)
-        charge_cop = _first(inputs.charge_cop_at(minutes), cop)
+        cop, charge_cop = self._cops(inputs, minutes)
         demand = max(0.0, _first(inputs.demand_kw_at(minutes), inputs.fallback_demand_kw, 0.0))
         vessel = inputs.vessel_kwh(at, SLOT_MINUTES / 60)
         vessel = max(0.0, vessel) * fraction if _finite(vessel) else 0.0
         space = demand * hours
 
-        window = inputs.charge_window
-        if window is not None and window[0] <= minutes < window[1] and _finite(inputs.charge_kw):
+        if self._charging(inputs, minutes):
             # Blokkens varme går i lageret. Bagefter står den som kredit,
             # ikke som behov ÷ COP oven i blokken - så tælles den ikke to gange.
             heat = inputs.charge_kw * hours
@@ -434,31 +444,26 @@ class _Ledger:
         self.phase = "steady"
         return max(space / cop + vessel / charge_cop, standby)
 
-    def observe_measurement(
-        self,
-        inputs: Inputs,
-        minutes: int,
-        cop: float,
-        predicted_kwh: float,
-        measured_kwh: float,
+    def observe(
+        self, inputs: Inputs, minutes: int, predicted_kwh: float, measured_kwh: float
     ) -> None:
-        """Ret lageret for forskellen mellem målt og forventet nu-forbrug.
+        """Ret lageret for forskellen mellem målt og regnet strøm i nu-halvtimen.
 
-        Nu-halvtimens vare strækker sig kun fra nu til halvtimeens slutning.
-        Lageret er allerede flyttet med det beregnede forbrug for den del.
-        Her lægger den målte strøm forskellen ind som varme i lageret, så
-        næste halvtime ikke fortsætter fra et forkert lager.
+        ``step`` har allerede flyttet lageret med det regnede forbrug for
+        resten af halvtimen. Kører pumpen mere eller mindre end regnet, lægges
+        forskellen gange COP'en i lageret, så næste halvtime fortsætter fra
+        det lager pumpen faktisk efterlader. I en ladeblok gælder lade-COP'en.
         """
         correction = measured_kwh - predicted_kwh
         if abs(correction) < 1e-9:
             return
-        thermal = correction * cop
-        self.level = max(0.0, self.level + thermal)
+        cop, charge_cop = self._cops(inputs, minutes)
+        heat = correction * (charge_cop if self._charging(inputs, minutes) else cop)
+        self.level = max(0.0, self.level + heat)
         if self.phase == "drain":
-            self.credit = max(0.0, self.credit + CREDIT_SHARE * thermal)
+            self.credit = max(0.0, self.credit + CREDIT_SHARE * heat)
             if self.credit <= 1e-9:
                 self.phase = "fill"
-
         target = self._target(inputs, minutes)
         if self.phase == "fill" and target is not None and self.level >= target:
             self.phase = "steady"
@@ -485,30 +490,14 @@ class _Ledger:
             take = min(space + from_hot, self.credit)
             self.credit -= take
             self.level = max(0.0, self.level - take)
-            uncovered = space + from_hot - take
-            if self.credit <= 1e-9:
-                uncovered = max(uncovered, vessel - from_hot)
-            if self.credit > 1e-9 and uncovered <= 1e-9:
+            if self.credit > 1e-9 and vessel - from_hot <= 1e-9:
                 return standby
-            if not self.boiler_burned and inputs.boiler_after is not None:
-                level, credit, hot = inputs.boiler_after
-                self.level = max(0.0, level)
-                self.hot = max(0.0, hot)
-                self.credit = CREDIT_SHARE * max(0.0, credit)
-                self.phase = "drain" if self.credit > 0 else "fill"
-                self.boiler_burned = True
-                uncovered = 0.0
-            if uncovered <= 1e-9:
-                return standby
-        elif not self.boiler_burned and inputs.boiler_after is not None:
-            level, credit, hot = inputs.boiler_after
-            self.level = max(0.0, level)
-            self.hot = max(0.0, hot)
-            self.credit = CREDIT_SHARE * max(0.0, credit)
-            self.phase = "drain" if self.credit > 0 else "fill"
-            self.boiler_burned = True
-
         vp = share * (space / cop + vessel / charge_cop)
+        level, credit, hot = inputs.boiler_after
+        self.level = max(0.0, level)
+        self.hot = max(0.0, hot)
+        self.credit = CREDIT_SHARE * max(0.0, credit)
+        self.phase = "drain" if self.credit > 0 else "fill"
         return max(vp, standby)
 
 

@@ -419,7 +419,9 @@ anlæggets egne, ikke faste tal:
   med, fordi for lidt varmepumpe i prognosen er den dyre fejl.
 - **Fyld.** Derefter kører pumpen med sin målte ydelse, til hele lageret står
   på fremløbet plus `hp_flow_offset` - halvtime for halvtime, for fremløbet
-  følger udetemperaturen.
+  følger udetemperaturen. Kører pumpen under målet når prognosen regnes,
+  er den midt i en opfyldning og fortsætter, selv om lageret kan levere
+  fremløbet igen.
 - **Jævnt.** Bagefter er det behov ÷ COP.
 
 Varmt vand kan kun tages fra den varme del; mangler den, starter pumpen
@@ -433,6 +435,18 @@ pillefyrhalvtime trækker huset derfor stadig fra lageret, og prognosen tæller
 kun standby. Løber lageret tør, brænder fyret, og lageret står derefter som
 efter et stop på `pellet_stop_temp`. En kort periode på pillefyr flytter
 derfor ingenting, så længe lageret rækker, og en brænding udskyder pumpen.
+
+I nu-halvtimen står varmepumpens målte effekt i stedet for den regnede, og
+på varmepumpe lægges forskellen gange COP'en i lageret: kører pumpen nu,
+fortsætter resten af prognosen fra det lager den efterlader. På pillefyr
+rører målingen ikke lageret: det regnes allerede fra fyrets stop på
+`pellet_stop_temp`.
+
+**Prognose mod målt.** Logbogen gemmer hver halvtime den prognose Predbat
+fik, og ved opstart og hver nat lægges den op mod varmepumpens målte strøm
+(`vpbacktest.py`). Fanen *Prognose mod målt* viser den gennemsnitlige
+afvigelse og skævheden pr. horisont fra en halv time til et døgn frem, og
+hvor ofte kilden ramte. Nu-halvtimen tæller ikke med: den er en måling.
 
 UVR'ens dagsforbrug nulstilles kl. 23:57; `utility_meter`-hjælperen fanger
 nulstillingen og nulstiller selv kl. 00, så Predbat ser én ren nulstilling.

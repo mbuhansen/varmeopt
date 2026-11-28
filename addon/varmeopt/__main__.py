@@ -38,7 +38,6 @@ from .ha import HaError, HomeAssistant, State
 from .journal import install as install_journal
 from .ledger import Ledger
 from .logbook import Logbook, Reading, read_rows
-from .vpbacktest import VPForecastBacktest
 from .radiator import RoomState, parse_rooms, room_state, snapshot
 from .migrate import (
     COP_TABLE_BT12_FILE,
@@ -80,6 +79,7 @@ from .store import Store
 from .standby import StandbyTest
 from .tank import WH_PER_LITER_K, Buffer, Tank
 from .usage import Usage
+from .vpbacktest import VPForecastBacktest
 from .web import WebUI
 
 log = logging.getLogger("varmeopt")
@@ -385,8 +385,10 @@ class Varmeopt:
         self.logbook = Logbook(None)
         # Behovets faktor - se demandfix.py.
         self.demand = DemandFactor()
-        # VP-prognosens efterprøvning mod faktisk strøm.
+        # VP-prognosens efterprøvning mod målt strøm - se vpbacktest.py.
+        # Resultatet gemmes ikke; det regnes igen fra logbogen ved opstart.
         self.vp_backtest = VPForecastBacktest()
+        self._backtest_due = True
         # Radiatorernes ventiler og rum til logbogen - se radiator.py.
         self.radiator_rooms = parse_rooms(options.radiator_rooms)
         self._night: str | None = None
@@ -1114,6 +1116,14 @@ class Varmeopt:
                 self._night_task = asyncio.ensure_future(
                     asyncio.to_thread(self._nightly, night)
                 )
+            elif self._backtest_due:
+                # Efter en genstart venter efterprøvningen ikke til natten.
+                self._backtest_due = False
+                path = self.logbook.path
+                if path is not None and path.exists():
+                    self._night_task = asyncio.ensure_future(
+                        asyncio.to_thread(self._startup_backtest, path)
+                    )
         self.status["demand_note"] = self.demand.note
         self._maybe_save()
 
@@ -1642,14 +1652,13 @@ class Varmeopt:
             "version": VERSION,
             "kilde": command.source or decision.source,
             "rå_kilde": decision.source,
+            # Prognosen Predbat fik, som [minutter frem, kWh, kilde] - se
+            # vpbacktest.py. Nu-halvtimen er en måling og står ikke med.
             "vp_prognose": (
                 [
-                    [
-                        int((at - base) / 60),
-                        round(kwh, 3),
-                        source,
-                    ]
-                    for at, source, kwh in self.vp_forecast.slots[:48]
+                    [int((at - base) / 60), round(kwh, 3), source]
+                    for at, source, kwh in self.vp_forecast.slots[:49]
+                    if at > base
                 ]
                 if self.vp_forecast is not None
                 else None
@@ -1872,13 +1881,34 @@ class Varmeopt:
         path = self.logbook.path
         try:
             rows = read_rows(path)
+        except Exception:  # noqa: BLE001 - nattens gennemgang vælter aldrig en cyklus
+            log.exception("nattens gennemgang: logbogen kunne ikke læses")
+            return
+        try:
             self.demand.nightly(rows, night)
+            log.info("behovets faktor: %s", self.demand.note)
+        except Exception:  # noqa: BLE001
+            log.exception("nattens gennemgang: behovets faktor fejlede")
+        self._backtest(rows)
+
+    def _startup_backtest(self, path: Any) -> None:
+        """Efterprøvningen ved opstart, så siden ikke står tom til natten."""
+        try:
+            rows = read_rows(path)
+        except Exception:  # noqa: BLE001
+            log.exception("efterprøvningen af VP-prognosen: logbogen kunne ikke læses")
+            return
+        self._backtest(rows)
+
+    def _backtest(self, rows: list[dict[str, Any]]) -> None:
+        """VP-prognosen mod målt strøm - se vpbacktest.py. Kører i en tråd."""
+        try:
             self.vp_backtest.nightly(rows)
             self.status["vp_backtest"] = self.vp_backtest.to_status()
             self.status["vp_backtest_note"] = self.vp_backtest.note
-            log.info("behovets faktor: %s", self.demand.note)
-        except Exception:  # noqa: BLE001 - nattens gennemgang vælter aldrig en cyklus
-            log.exception("nattens gennemgang fejlede")
+            log.info("VP-prognosen efterprøvet: %s", self.vp_backtest.note)
+        except Exception:  # noqa: BLE001
+            log.exception("efterprøvningen af VP-prognosen fejlede")
 
     async def _read_radiators(self, ha: HomeAssistant | None) -> list[RoomState]:
         """Rummenes termostater og ventiler. Tom uden HA eller uden rum."""

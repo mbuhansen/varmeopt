@@ -1,4 +1,15 @@
-"""Efterprøvning af VP-prognosen mod faktisk varmepumpeforbrug."""
+"""Efterprøvning af VP-prognosen mod varmepumpens målte strøm.
+
+Logbogen gemmer i hver halvtimes ``så`` den prognose Predbat fik, som
+``[minutter frem, kWh, kilde]``. Om natten lægges hver af dem op mod den
+halvtime den gjaldt, og afvigelsen samles pr. horisont: er prognosen god en
+halv time frem, men skæv et døgn frem, er det udsigten og ikke lageret der
+halter.
+
+Nu-halvtimen tæller ikke med. Den er den målte effekt i halvtimens første
+minut ganget op - en måling, ikke en prognose - og kilden er den der
+styrer lige nu.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +17,8 @@ from datetime import datetime
 from typing import Any
 
 MIN_DAYS = 7
+# Halvtimer med prognose og måling før en dag tæller med.
+DAY_SLOTS = 24
 
 
 def _finite(value: Any) -> bool:
@@ -17,7 +30,11 @@ def _finite(value: Any) -> bool:
 
 
 class VPForecastBacktest:
-    """Mål fejl ved 0, 30, ..., 24 timers horisont."""
+    """Afvigelsen pr. horisont fra en halv time til et døgn frem.
+
+    Afvigelsen er målt minus prognose: positiv er en prognose der var for
+    lav.
+    """
 
     def __init__(self) -> None:
         self.summary: dict[str, Any] = {
@@ -57,10 +74,14 @@ class VPForecastBacktest:
             for item in forecast:
                 if not isinstance(item, list) or len(item) < 3:
                     continue
-                minutes, predicted, source = item
+                minutes, predicted, source = item[:3]
                 if not _finite(minutes) or not _finite(predicted):
                     continue
                 horizon = int(minutes)
+                # 0 er nu-halvtimen, og negativ er en prognose bygget i
+                # halvtimen før logbogen skiftede - ingen af dem er en prognose.
+                if horizon <= 0:
+                    continue
                 target = origin + horizon * 60
                 measured = actual.get(target)
                 if measured is None:
@@ -78,23 +99,19 @@ class VPForecastBacktest:
         all_errors = []
         for horizon in sorted(errors):
             values = errors[horizon]
-            mae = sum(abs(v) for v in values) / len(values)
-            bias = sum(values) / len(values)
             right = source_right.get(horizon)
             horizons.append({
                 "minutter": horizon,
-                "mae_kwh": round(mae, 3),
-                "bias_kwh": round(bias, 3),
+                "mae_kwh": round(sum(abs(v) for v in values) / len(values), 3),
+                "bias_kwh": round(sum(values) / len(values), 3),
                 "halvtimer": len(values),
                 "kilde_andel": (
-                    round(sum(right) / len(right), 3)
-                    if right
-                    else None
+                    round(sum(right) / len(right), 3) if right else None
                 ),
             })
             all_errors.extend(values)
 
-        days = sum(1 for targets in per_day.values() if len(targets) >= 24)
+        days = sum(1 for targets in per_day.values() if len(targets) >= DAY_SLOTS)
         mae = (
             sum(abs(v) for v in all_errors) / len(all_errors)
             if all_errors
@@ -108,15 +125,15 @@ class VPForecastBacktest:
             "bias_kwh": round(bias, 3) if bias is not None else None,
             "horisonter": horizons,
         }
-        if not all_errors:
-            self.note = "samler data til VP-backtesten"
+        if mae is None or bias is None:
+            self.note = "samler data til efterprøvningen"
         elif days < MIN_DAYS:
-            self.note = f"VP-backtest: {days} af {MIN_DAYS} hele dage"
+            self.note = f"{days} af {MIN_DAYS} dage samlet"
         else:
-            sign = "over" if (bias or 0) > 0 else "under"
+            direction = "for lav" if bias > 0 else "for høj"
             self.note = (
-                f"VP-backtest: MAE {mae:.2f} kWh, "
-                f"{abs(bias):.2f} kWh {sign} i gennemsnit"
+                f"afviger {mae:.2f} kWh pr. halvtime, "
+                f"{abs(bias):.2f} kWh {direction} i gennemsnit"
             )
         return self.summary
 
