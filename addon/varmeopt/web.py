@@ -180,6 +180,7 @@ def _page(title: str, active: str, body: str) -> web.Response:
             ("tank", "./tank", "Lager"),
             ("plan", "./plan", "Plan"),
             ("ledger", "./ledger", "Regnskab"),
+            ("vp_backtest", "./vp-backtest", "VP-backtest"),
             ("usage", "./usage", "Forbrug"),
             ("curve", "./curve", "Varmekurve"),
             ("cop", "./cop", "COP-tabel"),
@@ -270,6 +271,7 @@ class WebUI:
         app.router.add_get("/curve", self.curve)
         app.router.add_get("/usage", self.usage)
         app.router.add_get("/ledger", self.ledger)
+        app.router.add_get("/vp-backtest", self.vp_backtest)
         app.router.add_get("/system", self.system)
         app.router.add_get("/debug.json", self.debug)
         app.router.add_post("/system", self.system)
@@ -628,6 +630,15 @@ class WebUI:
         """Regnskabet: hvad opladningerne kostede, og hvad de sparede."""
         ledger = self._ledger() if self._ledger is not None else None
         return _page("Regnskab", "ledger", _ledger_body(ledger, time.time()))
+
+    async def vp_backtest(self, _request: web.Request) -> web.Response:
+        """VP-prognosens nøjagtighed mod målt varmepumpeforbrug."""
+        status = self._status()
+        return _page(
+            "VP-backtest",
+            "vp_backtest",
+            _vp_backtest_body(status),
+        )
 
     async def curve(self, _request: web.Request) -> web.Response:
         curve = self._curve() if self._curve is not None else None
@@ -2023,6 +2034,61 @@ def _forecast_vs_measured(ledger: Any, now: float) -> tuple[str, str] | None:
     )
 
 
+def _vp_backtest_body(status: dict[str, Any]) -> str:
+    """Vis den natlige VP-backtest som overblik og horisonttabel."""
+    backtest = status.get("vp_backtest") or {}
+    note = status.get("vp_backtest_note") or "samler data til VP-backtesten"
+    days = backtest.get("dage") or 0
+    slots = backtest.get("halvtimer") or 0
+    mae = backtest.get("mae_kwh")
+    bias = backtest.get("bias_kwh")
+
+    summary = (
+        f"<h1>VP-backtest</h1>"
+        f"<p class=sub>{_esc(note)}</p>"
+        '<div class="card">'
+        f"<dl>"
+        f"<dt>Samlet MAE</dt><dd>{'—' if mae is None else f'{mae:.2f} kWh pr. halvtime'}</dd>"
+        f"<dt>Bias</dt><dd>{'—' if bias is None else f'{bias:+.2f} kWh pr. halvtime'}</dd>"
+        f"<dt>Historik</dt><dd>{days} hele dage, {slots} sammenlignelige halvtimer</dd>"
+        "</dl></div>"
+    )
+
+    horizons = backtest.get("horisonter") or []
+    if not horizons:
+        return summary + (
+            "<h2>Fejl frem i tiden</h2>"
+            "<p class=sub>Ingen sammenlignelige halvtimer endnu. "
+            "Prognosen og målingen skal begge dække halvtimen.</p>"
+        )
+
+    rows = []
+    for item in horizons:
+        minutes = item.get("minutter")
+        if not isinstance(minutes, (int, float)):
+            continue
+        hours = float(minutes) / 60
+        share = item.get("kilde_andel")
+        rows.append(
+            "<tr>"
+            f"<td>{hours:.1f} timer</td>"
+            f"<td>{item.get('mae_kwh'):.2f} kWh</td>"
+            f"<td>{item.get('bias_kwh'):+.2f} kWh</td>"
+            f"<td>{'—' if share is None else f'{share * 100:.0f} %'}</td>"
+            f"<td>{item.get('halvtimer') or 0}</td>"
+            "</tr>"
+        )
+
+    table = (
+        "<h2>Fejl frem i tiden</h2>"
+        '<div class="scroll"><table><thead><tr>'
+        "<th>Horisont</th><th>MAE</th><th>Bias</th>"
+        "<th>Kilde ramt</th><th>Halvtimer</th>"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
+    )
+    return summary + table
+
+
 def _selfcheck_section(s: dict[str, Any], logbook: Any) -> str:
     """Selvkontrollen: følges ordren, og samler logbogen?
 
@@ -2053,6 +2119,8 @@ def _selfcheck_section(s: dict[str, Any], logbook: Any) -> str:
         ))
     if s.get("demand_note"):
         rows.append(("Behovets faktor", _esc(s["demand_note"])))
+    if s.get("vp_backtest_note"):
+        rows.append(("VP-backtest", _esc(s["vp_backtest_note"])))
     # Radiatorerne - se radiator.py. Kun nu-billedet; et forsøg med kurven
     # læses i logbogen.
     now = s.get("radiator_now") or {}

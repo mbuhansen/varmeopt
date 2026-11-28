@@ -315,7 +315,15 @@ def build(inputs: Inputs) -> Forecast:
         else:
             kwh = _slot_kwh(inputs, at, minutes, share) * fraction
         if index == 0 and _finite(inputs.hp_power_kw):
-            kwh = max(inputs.hp_power_kw, STANDBY_KW) * SLOT_MINUTES / 60 * fraction
+            measured = max(inputs.hp_power_kw, STANDBY_KW) * SLOT_MINUTES / 60 * fraction
+            if ledger is not None:
+                cop = _first(inputs.cop_at(minutes) if minutes else None, inputs.cop_now, FALLBACK_COP)
+                if inputs.charge_window is not None:
+                    window = inputs.charge_window
+                    if window[0] <= minutes < window[1] and _finite(inputs.charge_kw):
+                        cop = _first(inputs.charge_cop_at(minutes), cop)
+                ledger.observe_measurement(inputs, minutes, cop, kwh, measured)
+            kwh = measured
         slots.append((at, source, kwh))
     note = ledger.note if ledger is not None else ""
     return Forecast(start=inputs.now, slots=slots, reason=reason, store_note=note)
@@ -344,6 +352,7 @@ class _Ledger:
     credit: float
     phase: str
     note: str
+    boiler_burned: bool = False
 
     @classmethod
     def start(cls, inputs: Inputs) -> "_Ledger | None":
@@ -425,6 +434,35 @@ class _Ledger:
         self.phase = "steady"
         return max(space / cop + vessel / charge_cop, standby)
 
+    def observe_measurement(
+        self,
+        inputs: Inputs,
+        minutes: int,
+        cop: float,
+        predicted_kwh: float,
+        measured_kwh: float,
+    ) -> None:
+        """Ret lageret for forskellen mellem målt og forventet nu-forbrug.
+
+        Nu-halvtimens vare strækker sig kun fra nu til halvtimeens slutning.
+        Lageret er allerede flyttet med det beregnede forbrug for den del.
+        Her lægger den målte strøm forskellen ind som varme i lageret, så
+        næste halvtime ikke fortsætter fra et forkert lager.
+        """
+        correction = measured_kwh - predicted_kwh
+        if abs(correction) < 1e-9:
+            return
+        thermal = correction * cop
+        self.level = max(0.0, self.level + thermal)
+        if self.phase == "drain":
+            self.credit = max(0.0, self.credit + CREDIT_SHARE * thermal)
+            if self.credit <= 1e-9:
+                self.phase = "fill"
+
+        target = self._target(inputs, minutes)
+        if self.phase == "fill" and target is not None and self.level >= target:
+            self.phase = "steady"
+
     def _pellet(
         self,
         inputs: Inputs,
@@ -447,14 +485,30 @@ class _Ledger:
             take = min(space + from_hot, self.credit)
             self.credit -= take
             self.level = max(0.0, self.level - take)
-            if self.credit > 1e-9 and vessel - from_hot <= 1e-9:
+            uncovered = space + from_hot - take
+            if self.credit <= 1e-9:
+                uncovered = max(uncovered, vessel - from_hot)
+            if self.credit > 1e-9 and uncovered <= 1e-9:
                 return standby
+            if not self.boiler_burned and inputs.boiler_after is not None:
+                level, credit, hot = inputs.boiler_after
+                self.level = max(0.0, level)
+                self.hot = max(0.0, hot)
+                self.credit = CREDIT_SHARE * max(0.0, credit)
+                self.phase = "drain" if self.credit > 0 else "fill"
+                self.boiler_burned = True
+                uncovered = 0.0
+            if uncovered <= 1e-9:
+                return standby
+        elif not self.boiler_burned and inputs.boiler_after is not None:
+            level, credit, hot = inputs.boiler_after
+            self.level = max(0.0, level)
+            self.hot = max(0.0, hot)
+            self.credit = CREDIT_SHARE * max(0.0, credit)
+            self.phase = "drain" if self.credit > 0 else "fill"
+            self.boiler_burned = True
+
         vp = share * (space / cop + vessel / charge_cop)
-        level, credit, hot = inputs.boiler_after
-        self.level = max(0.0, level)
-        self.hot = max(0.0, hot)
-        self.credit = CREDIT_SHARE * max(0.0, credit)
-        self.phase = "drain" if self.credit > 0 else "fill"
         return max(vp, standby)
 
 

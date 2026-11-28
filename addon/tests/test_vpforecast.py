@@ -140,6 +140,29 @@ class BuildTest(unittest.TestCase):
 
         self.assertAlmostEqual(forecast.slots[0][2], 1.5 * 0.5 * (20 / 30), places=9)
 
+    def test_the_measured_now_draw_updates_the_following_store_state(self):
+        common = dict(
+            now=T0 + 600,
+            vessel_kwh=lambda at, hours: 0.0,
+            stored_kwh=24.0,
+            credit_kwh=15.0,
+            hot_kwh=10.0,
+            charge_kw=8.0,
+            fill_to_kwh_at=lambda m: 14.0,
+        )
+        predicted = build(inputs(**common))
+        measured = build(inputs(**common, hp_power_kw=4.0))
+
+        def first_draw(forecast):
+            return next(
+                i
+                for i, (_, _, kwh) in enumerate(forecast.slots)
+                if i > 0 and kwh > STANDBY_KW * 0.5 + 1e-9
+            )
+
+        self.assertGreater(first_draw(predicted), 1)
+        self.assertGreater(first_draw(measured), first_draw(predicted))
+
     def test_missing_lookups_fall_back_rather_than_vanish(self):
         forecast = build(
             inputs(
@@ -359,6 +382,74 @@ class PelletOnDemandTest(unittest.TestCase):
         self.assertEqual(self.first_draw(spell), self.first_draw(all_vp))
         for index in (1, 2, 3):
             self.assertAlmostEqual(spell.slots[index][2], STANDBY_KW * 0.5, places=9)
+
+    def test_a_short_pellet_spell_keeps_the_store_it_has_drained(self):
+        pellet_inputs = inputs(
+            vessel_kwh=lambda at, hours: 0.0,
+            charge_kw=8.0,
+            hot_kwh=10.0,
+            fill_to_kwh_at=lambda m: 14.0,
+            boiler_after=self.AFTER,
+            stored_kwh=20.0,
+            credit_kwh=12.0,
+            sources={T0 + i * SLOT_SECONDS: PELLET for i in (1, 2, 3)},
+        )
+        ledger = vpforecast._Ledger.start(pellet_inputs)
+
+        self.assertIsNotNone(ledger)
+        for index in (1, 2, 3):
+            ledger.step(
+                pellet_inputs,
+                T0 + index * SLOT_SECONDS,
+                index * 30,
+                0.0,
+                1.0,
+            )
+
+        self.assertFalse(ledger.boiler_burned)
+        self.assertAlmostEqual(ledger.level, 15.5, places=9)
+        self.assertAlmostEqual(ledger.credit, 5.1, places=9)
+
+    def test_a_pellet_burn_is_not_reset_by_every_following_half_hour(self):
+        spell = self.ledger(
+            [1, 2, 3, 4],
+            stored_kwh=3.0,
+            credit_kwh=0.0,
+        )
+
+        ledger = vpforecast._Ledger.start(
+            inputs(
+                vessel_kwh=lambda at, hours: 0.0,
+                charge_kw=8.0,
+                hot_kwh=10.0,
+                fill_to_kwh_at=lambda m: 14.0,
+                boiler_after=self.AFTER,
+                stored_kwh=3.0,
+                credit_kwh=0.0,
+                sources={T0 + i * SLOT_SECONDS: PELLET for i in (1, 2, 3, 4)},
+            )
+        )
+
+        self.assertIsNotNone(ledger)
+        for index in range(1, 5):
+            ledger.step(
+                inputs(
+                    vessel_kwh=lambda at, hours: 0.0,
+                    charge_kw=8.0,
+                    hot_kwh=10.0,
+                    fill_to_kwh_at=lambda m: 14.0,
+                    boiler_after=self.AFTER,
+                    stored_kwh=3.0,
+                    credit_kwh=0.0,
+                    sources={T0 + i * SLOT_SECONDS: PELLET for i in (1, 2, 3, 4)},
+                ),
+                T0 + index * SLOT_SECONDS,
+                index * 30,
+                0.0,
+                1.0,
+            )
+
+        self.assertTrue(ledger.boiler_burned)
 
     def test_a_pellet_spell_on_an_empty_store_burns_and_holds_off_the_pump(self):
         # Lageret er tomt: fyret brænder til tank A's midt står på 65, og

@@ -38,6 +38,7 @@ from .ha import HaError, HomeAssistant, State
 from .journal import install as install_journal
 from .ledger import Ledger
 from .logbook import Logbook, Reading, read_rows
+from .vpbacktest import VPForecastBacktest
 from .radiator import RoomState, parse_rooms, room_state, snapshot
 from .migrate import (
     COP_TABLE_BT12_FILE,
@@ -384,6 +385,8 @@ class Varmeopt:
         self.logbook = Logbook(None)
         # Behovets faktor - se demandfix.py.
         self.demand = DemandFactor()
+        # VP-prognosens efterprøvning mod faktisk strøm.
+        self.vp_backtest = VPForecastBacktest()
         # Radiatorernes ventiler og rum til logbogen - se radiator.py.
         self.radiator_rooms = parse_rooms(options.radiator_rooms)
         self._night: str | None = None
@@ -1639,6 +1642,18 @@ class Varmeopt:
             "version": VERSION,
             "kilde": command.source or decision.source,
             "rå_kilde": decision.source,
+            "vp_prognose": (
+                [
+                    [
+                        int((at - base) / 60),
+                        round(kwh, 3),
+                        source,
+                    ]
+                    for at, source, kwh in self.vp_forecast.slots[:48]
+                ]
+                if self.vp_forecast is not None
+                else None
+            ),
             "styrer": command.acting,
             "lad_op": decision.charge,
             # «lav» er den blok der kører, «lav_valgt» hvad planlæggeren valgte
@@ -1858,6 +1873,9 @@ class Varmeopt:
         try:
             rows = read_rows(path)
             self.demand.nightly(rows, night)
+            self.vp_backtest.nightly(rows)
+            self.status["vp_backtest"] = self.vp_backtest.to_status()
+            self.status["vp_backtest_note"] = self.vp_backtest.note
             log.info("behovets faktor: %s", self.demand.note)
         except Exception:  # noqa: BLE001 - nattens gennemgang vælter aldrig en cyklus
             log.exception("nattens gennemgang fejlede")

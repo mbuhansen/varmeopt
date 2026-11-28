@@ -28,7 +28,12 @@ class LogbookTest(unittest.TestCase):
 
     def seen(self):
         self.seen_calls += 1
-        return {"kilde": "varmepumpe", "plan": {"x": 1}, "frem": {"behov_kw": [1.0]}}
+        return {
+            "kilde": "varmepumpe",
+            "plan": {"x": 1},
+            "frem": {"behov_kw": [1.0]},
+            "vp_prognose": [[0, 1.2, "varmepumpe"]],
+        }
 
     def walk(self, book, minutes, start=0, **kw):
         rows = []
@@ -114,6 +119,10 @@ class LogbookTest(unittest.TestCase):
         light = book.light()
         self.assertNotIn("plan", light[0]["så"])
         self.assertNotIn("frem", light[0]["så"])
+        self.assertEqual(
+            light[0]["så"]["vp_prognose"],
+            [[0, 1.2, "varmepumpe"]],
+        )
         self.assertIn("plan", book.recent[0]["så"])
 
     def test_seen_failure_does_not_break(self):
