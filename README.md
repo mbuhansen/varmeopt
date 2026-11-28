@@ -361,7 +361,13 @@ i Predbats kode:
    ML lærer så huset uden varmepumpe. Det gøres med `iboost_energy_today`,
    som Predbat trækker fra lasten før ML'en træner — også når `iboost_enable`
    er slået fra (`load_ml_component.py: iboost_subtract_active`). Tælleren
-   skal være kWh og nulstilles hver nat; UVR'ens «VP dagsforbrug» er det.
+   skal være kWh og nulstilles hver nat. ACthor'en bruger allerede pladsen,
+   så den får summen af begge: en `utility_meter`-hjælper (daglig, kl. 00)
+   på UVR'ens «VP dagsforbrug», `sensor.uvr16x2_vp_forbrug_i_dag`, og en
+   `min_max`-hjælper (sum) af den og `sensor.acthor_9s_forbrug_today`,
+   `sensor.iboost_og_vp_forbrug_i_dag`. UVR-tælleren lægges ikke direkte i
+   summen: den nulstilles kl. 23:57, og efter faldet ville Predbat læse
+   ACthor'ens dagstal som nyt forbrug.
 2. **Varmeopts prognose lægges oveni.** `sensor.varmeopt_vp_prognose` bærer
    attributten `external` i PredHeats format: kumuleret kWh pr. halvtime, 50
    timer frem. Predbat lægger den til ML-prognosen (`fetch.py:
@@ -372,7 +378,7 @@ i Predbats kode:
     - sensor.hostname_scb_5313dd_home_consumption_total
   load_power:
     - sensor.hostname_scb_5313dd_home_power
-  iboost_energy_today: sensor.node_1_analog_logging_20
+  iboost_energy_today: sensor.iboost_og_vp_forbrug_i_dag
   load_forecast:
     - sensor.varmeopt_vp_prognose$external
 ```
@@ -384,20 +390,23 @@ De første dage er Predbats prognose mere usikker.
 
 Prognosen pr. halvtime: på varmepumpe husets varmebehov ÷ COP plus det
 beholderen og spaen tager ud af lageret ÷ COP'en ved ladetemperatur; i en
-opladningsblok blokkens ladeeffekt ÷ lade-COP; på pillefyr kun standby. En
-halvtime skifter først kilde i prognosen, når varmeprisen er krydset helt
-over båndet `source_hysteresis` om pillefyrets pris, og `control_confirm_plans`
-Predbat-beregninger har sagt det samme — ellers skubber de to til hinanden,
-fordi varmeopts valg bygger på Predbats priser og omvendt. Uden plan, med
+opladningsblok blokkens ladeeffekt ÷ lade-COP; på pillefyr kun standby
+(kompressorens varmelegeme). Inde i et bånd på ±0,10 kr om pillefyrets
+varmepris er prognosen ikke enten-eller: varmepumpens andel glider fra 1 ved
+den billige kant over 0,7 lige på pillefyrets pris til 0 ved den dyre kant.
+Midten hælder mod varmepumpen, fordi fejlene er skæve og fordi den er den
+foretrukne kilde. Uden andelen vippede et ryk på et par øre i batteriets
+værdi alle halvtimer på én gang — den 22. november gik døgnsummen fra 1,7 til
+24,6 kWh på fem kvarter. Et spring helt over båndet venter stadig på
+`control_confirm_plans` Predbat-beregninger — ellers skubber de to til
+hinanden, fordi varmeopts valg bygger på Predbats priser og omvendt. Uden plan, med
 styringen slået fra, bag projektionen og når add-on'en stopper, er
 prognosen **varmepumpe overalt**: mangler pumpen i Predbats plan, sælges
 batteriet tomt; står den der for meget, koster det et hold på næsten
 ingenting.
 
-UVR'ens dagsforbrug nulstilles kl. 23:57, lige uden for Predbats
-midnatsvindue (23:58–00:06). På en dag hvor varmepumpen har brugt under
-1 kWh, går op til 1 kWh af næste dags første forbrug tabt i ML'ens historik.
-Kan UVR'en nulstille ved midnat, forsvinder det.
+UVR'ens dagsforbrug nulstilles kl. 23:57; `utility_meter`-hjælperen fanger
+nulstillingen og nulstiller selv kl. 00, så Predbat ser én ren nulstilling.
 
 ## Opdatering
 

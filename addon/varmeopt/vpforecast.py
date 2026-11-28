@@ -20,9 +20,19 @@ energien er kumuleret. Predbat bruger kun tilvæksten, så kurven starter ved
 **Rundgangen.** Varmeopts valg bygger på Predbats priser, og Predbats priser
 bygger på den last varmeopt melder. Uden dæmpning skubber de til hinanden
 hvert femte minut. En halvtime skifter derfor først kilde i prognosen, når
-varmeprisen er krydset helt over hysteresebåndet om pillefyrets pris *og*
-to Predbat-beregninger i træk har sagt det samme - samme regel som
+varmeprisen er krydset helt over båndet om pillefyrets pris *og* to
+Predbat-beregninger i træk har sagt det samme - samme regel som
 ``control_confirm_plans`` for styringen.
+
+**Det tætte løb.** Inde i båndet er prognosen ikke enten-eller: varmepumpens
+andel glider fra 1 ved den billige kant til 0 ved den dyre, og midt i båndet
+står den på ``MID_SHARE``. Gennemgangen den 28. november viste hvorfor:
+varmepumpens varmepris lå 0,69-0,82 mod pillefyrets 0,756 nat og morgen, og
+fordi batteriets værdi er stort set ét tal over mange timer, flyttede et ryk
+på et par øre i en ny Predbat-beregning *alle* halvtimer over kanten på én
+gang - den 22. november gik døgnsummen fra 1,7 til 24,6 kWh på fem kvarter.
+Prognosen svingede mest dér hvor valget var mindst værd. Nu flytter et lille
+prisryk prognosen lidt, og rundgangen med Predbat forstærker sig svagere.
 
 **Fejl er skæve.** Mangler varmepumpen i Predbats prognose, sælger Predbat
 batteriet tomt, og så kører pumpen på genkøbt strøm. Står den der for
@@ -51,6 +61,16 @@ HORIZON_SLOTS = 100
 # også være her, ellers mangler den i Predbats plan.
 STANDBY_KW = 0.07
 
+# Prognosens bånd om pillefyrets varmepris, kr/kWh varme. Bredere end
+# styringens ``source_hysteresis``, så det dækker det tætte løb der faktisk
+# ses (0,69-0,82 mod 0,756 den 28. november).
+FORECAST_BAND = 0.10
+
+# Varmepumpens andel når varmeprisen står lige på pillefyrets. Over en halv,
+# fordi fejlene er skæve (se ovenfor), og fordi varmepumpen er den kilde der
+# foretrækkes: pillefyret kræver at der købes og bæres piller.
+MID_SHARE = 0.7
+
 # Kendes COP'en slet ikke, regnes der med den her. Det er et skøn, men et
 # forsigtigt et: hellere for meget strøm i Predbats plan end for lidt.
 FALLBACK_COP = 3.5
@@ -70,6 +90,7 @@ class _Held:
     """Den kilde en halvtime står med i prognosen, og et skifte der venter."""
 
     source: str
+    heat: float | None = None
     pending: str | None = None
     seen: set[Any] = field(default_factory=set)
 
@@ -87,6 +108,7 @@ class SourceMemory:
         self.confirm = max(1, int(confirm))
         self._held: dict[float, _Held] = {}
         self._cycle = 0
+        self._pellet: float | None = None
 
     def update(
         self,
@@ -101,6 +123,7 @@ class SourceMemory:
         stempel fra Predbat tæller hver cyklus som en ny beregning.
         """
         self._cycle += 1
+        self._pellet = pellet_price
         stamp = plan_stamp if plan_stamp is not None else ("cyklus", self._cycle)
         for at in [at for at in self._held if at < now_slot]:
             del self._held[at]
@@ -108,8 +131,9 @@ class SourceMemory:
         for at, source, heat in rows:
             held = self._held.get(at)
             if held is None:
-                self._held[at] = _Held(source)
+                self._held[at] = _Held(source, heat)
                 continue
+            held.heat = heat
             if source == held.source or not self._crossed(source, heat, pellet_price):
                 held.pending, held.seen = None, set()
                 continue
@@ -117,8 +141,25 @@ class SourceMemory:
                 held.pending, held.seen = source, set()
             held.seen.add(stamp)
             if len(held.seen) >= self.confirm:
-                self._held[at] = _Held(source)
+                self._held[at] = _Held(source, heat)
         return {at: held.source for at, held in self._held.items()}
+
+    def shares(self) -> dict[float, float]:
+        """Varmepumpens andel pr. halvtime, 0-1.
+
+        Inde i båndet glider den med varmeprisen - se ``vp_share``. Uden for
+        båndet er det den holdte kilde: et spring helt over båndet venter
+        stadig på de to Predbat-beregninger.
+        """
+        out = {}
+        for at, held in self._held.items():
+            share = None
+            if _finite(self._pellet):
+                share = vp_share(held.heat, self._pellet, self.band)
+            if share is None or share in (0.0, 1.0):
+                share = 1.0 if held.source == VP else 0.0
+            out[at] = share
+        return out
 
     def _crossed(self, source: str, heat: float | None, pellet: float) -> bool:
         """Er varmeprisen helt over på den anden side af båndet?"""
@@ -127,6 +168,26 @@ class SourceMemory:
         if source == VP:
             return heat < pellet - self.band
         return heat > pellet + self.band
+
+
+def vp_share(
+    heat: float | None, pellet: float, band: float, mid: float = MID_SHARE
+) -> float | None:
+    """Varmepumpens andel ved en varmepris: 1 ved den billige kant af båndet,
+    ``mid`` lige på pillefyrets pris, 0 ved den dyre kant. Lineært imellem.
+    None uden en brugbar pris."""
+    if not _finite(heat) or not _finite(pellet):
+        return None
+    if band <= 0:
+        return 1.0 if heat <= pellet else 0.0
+    d = heat - pellet
+    if d <= -band:
+        return 1.0
+    if d >= band:
+        return 0.0
+    if d <= 0:
+        return 1.0 - (1.0 - mid) * (d + band) / band
+    return mid * (1.0 - d / band)
 
 
 @dataclass(frozen=True)
@@ -145,6 +206,9 @@ class Inputs:
     hp_power_kw: float | None = None
     charge_window: tuple[int, int] | None = None
     charge_kw: float | None = None
+    # Varmepumpens andel pr. halvtime - se ``SourceMemory.shares``. Mangler
+    # en halvtime, gælder kilden: 1 på varmepumpe, 0 på pillefyr.
+    shares: dict[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -190,7 +254,10 @@ def build(inputs: Inputs) -> Forecast:
         at = base + index * SLOT_SECONDS
         minutes = index * SLOT_MINUTES
         source = inputs.sources.get(at, VP) if inputs.acting else VP
-        kwh = _slot_kwh(inputs, at, minutes, source)
+        share = 1.0 if source == VP else 0.0
+        if inputs.acting and inputs.shares and index > 0:
+            share = inputs.shares.get(at, share)
+        kwh = _slot_kwh(inputs, at, minutes, share)
         if index == 0:
             remaining = max(0.0, 1.0 - elapsed)
             if _finite(inputs.hp_power_kw):
@@ -202,11 +269,13 @@ def build(inputs: Inputs) -> Forecast:
 
 def fallback(inputs: Inputs) -> Forecast:
     """Varmepumpe overalt - når varmeopt ikke står inde for andet."""
-    forecast = build(replace(inputs, acting=False, charge_window=None, hp_power_kw=None))
+    forecast = build(
+        replace(inputs, acting=False, charge_window=None, hp_power_kw=None, shares=None)
+    )
     return Forecast(forecast.start, forecast.slots, "tilbagefald: add-on'en er stoppet")
 
 
-def _slot_kwh(inputs: Inputs, at: float, minutes: int, source: str) -> float:
+def _slot_kwh(inputs: Inputs, at: float, minutes: int, share: float) -> float:
     hours = SLOT_MINUTES / 60
     standby = STANDBY_KW * hours
     cop = _first(inputs.cop_at(minutes) if minutes else None, inputs.cop_now, FALLBACK_COP)
@@ -216,7 +285,7 @@ def _slot_kwh(inputs: Inputs, at: float, minutes: int, source: str) -> float:
     if window is not None and window[0] <= minutes < window[1] and _finite(inputs.charge_kw):
         return max(inputs.charge_kw / charge_cop * hours, standby)
 
-    if source != VP:
+    if share <= 0:
         return standby
 
     demand = _first(inputs.demand_kw_at(minutes), inputs.fallback_demand_kw, 0.0)
@@ -224,7 +293,7 @@ def _slot_kwh(inputs: Inputs, at: float, minutes: int, source: str) -> float:
     kwh = max(0.0, demand) / cop * hours
     if _finite(vessel) and vessel > 0:
         kwh += vessel / charge_cop
-    return max(kwh, standby)
+    return max(kwh * min(1.0, share), standby)
 
 
 def _first(*values: Any) -> float:

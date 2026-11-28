@@ -7,7 +7,9 @@ from pathlib import Path
 
 from varmeopt import vpforecast
 from varmeopt.vpforecast import (
+    FORECAST_BAND,
     HORIZON_SLOTS,
+    MID_SHARE,
     PELLET,
     SLOT_SECONDS,
     STANDBY_KW,
@@ -16,6 +18,7 @@ from varmeopt.vpforecast import (
     SourceMemory,
     build,
     fallback,
+    vp_share,
 )
 
 PELLET_PRICE = 0.71
@@ -157,6 +160,78 @@ class BuildTest(unittest.TestCase):
 
         self.assertEqual(forecast.slots[1][1], VP)
         self.assertIn("stoppet", forecast.reason)
+
+
+class TightRaceTest(unittest.TestCase):
+    """Det tætte løb: inde i båndet glider varmepumpens andel med prisen."""
+
+    def test_the_share_runs_from_one_through_the_middle_to_zero(self):
+        band = FORECAST_BAND
+        self.assertAlmostEqual(vp_share(PELLET_PRICE - band, PELLET_PRICE, band), 1.0)
+        self.assertAlmostEqual(vp_share(PELLET_PRICE, PELLET_PRICE, band), MID_SHARE)
+        self.assertAlmostEqual(vp_share(PELLET_PRICE + band, PELLET_PRICE, band), 0.0)
+        self.assertAlmostEqual(
+            vp_share(PELLET_PRICE - band / 2, PELLET_PRICE, band), (1 + MID_SHARE) / 2
+        )
+        self.assertAlmostEqual(vp_share(PELLET_PRICE + band / 2, PELLET_PRICE, band), MID_SHARE / 2)
+        self.assertIsNone(vp_share(None, PELLET_PRICE, band))
+
+    def test_the_middle_leans_towards_the_heat_pump(self):
+        # Fejlene er skæve, og varmepumpen foretrækkes.
+        self.assertGreater(MID_SHARE, 0.5)
+
+    def test_a_small_shift_across_the_pellet_price_moves_the_day_a_little(self):
+        # Den 22. november kl. 16: alle halvtimer lå tæt ved pillefyret, et ryk
+        # på et par øre i en ny Predbat-beregning flyttede døgnsummen fra 1,7
+        # til 24,6 kWh. Her må det samme ryk kun flytte den en smule.
+        memory = SourceMemory(band=FORECAST_BAND, confirm=2)
+        slots = [T0 + i * SLOT_SECONDS for i in range(1, 49)]
+        above = PELLET_PRICE + 0.02
+        below = PELLET_PRICE - 0.02
+
+        memory.update(T0, [(at, PELLET, above) for at in slots], PELLET_PRICE, "plan-1")
+        before = build(inputs(sources={at: PELLET for at in slots}, shares=memory.shares()))
+        held = memory.update(T0, [(at, VP, below) for at in slots], PELLET_PRICE, "plan-2")
+        after = build(inputs(sources=held, shares=memory.shares()))
+
+        full = build(inputs(sources={at: VP for at in slots})).kwh_within(24)
+        swing = abs(after.kwh_within(24) - before.kwh_within(24))
+        self.assertLess(swing, 0.2 * full, "et ryk på 4 øre må ikke vende hele døgnet")
+        self.assertGreater(before.kwh_within(24), 0.3 * full)
+
+    def test_a_jump_across_the_whole_band_still_waits_for_two_plans(self):
+        memory = SourceMemory(band=FORECAST_BAND, confirm=2)
+        slot = T0 + SLOT_SECONDS
+        memory.update(T0, [(slot, PELLET, PELLET_PRICE + 0.3)], PELLET_PRICE, "plan-1")
+
+        memory.update(T0, [(slot, VP, PELLET_PRICE - 0.3)], PELLET_PRICE, "plan-2")
+        once = memory.shares()[slot]
+        memory.update(T0, [(slot, VP, PELLET_PRICE - 0.3)], PELLET_PRICE, "plan-3")
+        twice = memory.shares()[slot]
+
+        self.assertEqual(once, 0.0)
+        self.assertEqual(twice, 1.0)
+
+    def test_a_share_scales_the_heat_pump_draw_but_not_below_standby(self):
+        slot = T0 + SLOT_SECONDS
+        full = build(inputs(sources={slot: VP})).slots[1][2]
+
+        half = build(inputs(sources={slot: VP}, shares={slot: 0.5})).slots[1][2]
+        none = build(inputs(sources={slot: VP}, shares={slot: 0.0})).slots[1][2]
+
+        self.assertAlmostEqual(half, full * 0.5, places=9)
+        self.assertAlmostEqual(none, STANDBY_KW * 0.5, places=9)
+
+    def test_the_current_half_hour_follows_the_guard_not_the_share(self):
+        forecast = build(inputs(sources={T0: VP}, shares={T0: 0.0}))
+
+        self.assertGreater(forecast.slots[0][2], STANDBY_KW * 0.5)
+
+    def test_without_control_the_shares_are_ignored(self):
+        slot = T0 + SLOT_SECONDS
+        forecast = build(inputs(sources={slot: VP}, shares={slot: 0.0}, acting=False))
+
+        self.assertGreater(forecast.slots[1][2], STANDBY_KW * 0.5)
 
 
 class ExternalFormatTest(unittest.TestCase):

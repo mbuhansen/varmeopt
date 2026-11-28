@@ -418,10 +418,12 @@ class Varmeopt:
         self._pump_started_at: float | None = None
         self._pump_was_running = False
         # Kilden pr. halvtime i prognosen til Predbat, husket på tværs af
-        # cyklusser - se ``vpforecast.SourceMemory``. Samme bånd og samme
-        # antal Predbat-beregninger som styringen bruger.
+        # cyklusser - se ``vpforecast.SourceMemory``. Samme antal
+        # Predbat-beregninger som styringen, men prognosens eget, bredere bånd,
+        # som varmepumpens andel glider hen over.
         self.vp_memory = vpforecast.SourceMemory(
-            band=options.source_hysteresis, confirm=options.control_confirm_plans
+            band=max(options.source_hysteresis, vpforecast.FORECAST_BAND),
+            confirm=options.control_confirm_plans,
         )
         self.vp_forecast: vpforecast.Forecast | None = None
         self._vp_inputs: vpforecast.Inputs | None = None
@@ -2730,6 +2732,7 @@ class Varmeopt:
             hp_power_kw=balance.hp_power_kw if balance is not None else None,
             charge_window=window,
             charge_kw=self.charge_rate.effective_kw,
+            shares=self.vp_memory.shares(),
         )
         self._vp_inputs = inputs
         self.vp_forecast = vpforecast.build(inputs)
@@ -2751,6 +2754,13 @@ class Varmeopt:
         if forecast is None:
             return
         on_vp = sum(1 for _, source, _ in forecast.slots[:48] if source == vpforecast.VP)
+        shares = (self._vp_inputs.shares if self._vp_inputs is not None else None) or {}
+        vp_share = sum(
+            shares.get(at, 1.0 if source == vpforecast.VP else 0.0)
+            for at, source, _ in forecast.slots[:48]
+        ) / 48
+        if forecast.reason != "projektionen":
+            vp_share = 1.0
         await ha.set_state(
             SENSOR_VP_FORECAST,
             round(forecast.kwh_within(24), 2),
@@ -2761,6 +2771,7 @@ class Varmeopt:
                 "external": forecast.external(),
                 "kilde": forecast.reason,
                 "varmepumpe_halvtimer_24t": on_vp,
+                "varmepumpe_andel_24t": round(vp_share, 2),
                 "note": "varmepumpens forventede strøm de næste 24 t; "
                 "Predbat læser attributten external",
             },
