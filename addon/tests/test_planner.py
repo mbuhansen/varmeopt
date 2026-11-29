@@ -45,6 +45,18 @@ class SourceTest(unittest.TestCase):
         self.assertEqual(source, "varmepumpe")
         self.assertIn("tæt", why)
 
+    def test_the_pellet_price_is_shown_rounded_down(self):
+        # 29. november: «VP 0.76, pille 0.76» mens varmepumpen lå over
+        # pillefyrets 0,7559. Rundet ned er forskellen til at se.
+        source, why = source_now(0.7604, 0.7559, 0.05, current="pillefyr")
+
+        self.assertEqual(source, "pillefyr")
+        self.assertIn("VP 0.76, pille 0.75", why)
+        _, why = source_now(0.74, 0.7559, 0.05)
+        self.assertIn("≤ pille 0.75", why)
+        _, why = source_now(0.90, 0.71, 0.05)
+        self.assertIn("pille 0.71", why)
+
     def test_a_close_race_stays_on_the_running_source(self):
         # 29. oktober kl. 18:00: VP 0,74 mod pille 0,71. Pillefyret kørte, og
         # varmepumpen var tre øre dyrere - den må ikke vinde båndet.

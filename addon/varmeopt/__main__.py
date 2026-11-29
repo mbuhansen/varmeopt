@@ -59,7 +59,7 @@ from .migrate import (
 from .options import Options
 from .outdoorbias import OutdoorBias
 from .pelletload import PelletLoad
-from .planner import Planner, choose_charge, minutes_until_hour
+from .planner import Planner, choose_charge, minutes_until_hour, pellet_shown
 from .prices import (
     BATTERY,
     BATTERY_LOSS,
@@ -1111,11 +1111,11 @@ class Varmeopt:
             price = prices["price_now"]
             heat = prices.get("heat_price")
             log.info(
-                "el %.2f kr/kWh (%s) | varme %s mod pille %.2f",
+                "el %.2f kr/kWh (%s) | varme %s mod pille %s",
                 price.kr_per_kwh,
                 price.reason,
                 f"{heat:.2f}" if heat is not None else "-",
-                prices["pellet_price"],
+                pellet_shown(prices["pellet_price"]),
             )
             await self._safely(
                 "elpris", self._publish_price(ha, prices, decision, command)

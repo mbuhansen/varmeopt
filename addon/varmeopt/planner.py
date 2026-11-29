@@ -292,6 +292,19 @@ def minutes_until_hour(hour: float | None, now: float) -> int | None:
 SOURCES = ("varmepumpe", "pillefyr")
 
 
+def pellet_shown(pellet_price: float) -> str:
+    """Pillefyrets varmepris som den står på skærmen: rundet *ned*.
+
+    Varmepumpen vinder først når den er lig med eller under pillefyret.
+    Med to decimaler blev pillefyrets 0,7559 til «0,76», og den 29. november
+    stod der «tæt løb — bliver på pillefyr (VP 0.76, pille 0.76)» mens
+    varmepumpen faktisk lå et par tiendedele øre over. Rundet ned står der
+    «pille 0.75», og så er det til at se at varmepumpen skal ned. Kun
+    teksten - beslutningen regner med det fulde tal.
+    """
+    return f"{math.floor(pellet_price * 100 + 1e-9) / 100:.2f}"
+
+
 def source_now(
     heat_price: float | None,
     pellet_price: float,
@@ -321,17 +334,18 @@ def source_now(
     """
     if heat_price is None:
         return "varmepumpe", "ingen COP — antager varmepumpe"
+    shown = pellet_shown(pellet_price)
     # Slitagen står med i tallet, men ikke i teksten. At varmepumpevarme
     # koster det den koster, er en egenskab ved prisen - ikke en oplysning der
     # hører hjemme i hver eneste linje.
     if heat_price > pellet_price + hysteresis:
-        return "pillefyr", f"VP {heat_price:.2f} > pille {pellet_price:.2f}"
+        return "pillefyr", f"VP {heat_price:.2f} > pille {shown}"
     if heat_price <= pellet_price:
-        return "varmepumpe", f"VP {heat_price:.2f} ≤ pille {pellet_price:.2f}"
+        return "varmepumpe", f"VP {heat_price:.2f} ≤ pille {shown}"
     if current in SOURCES:
         return current, (
             f"tæt løb — bliver på {current} "
-            f"(VP {heat_price:.2f}, pille {pellet_price:.2f})"
+            f"(VP {heat_price:.2f}, pille {shown})"
         )
     return "varmepumpe", "tæt løb — varmepumpen foretrækkes"
 
