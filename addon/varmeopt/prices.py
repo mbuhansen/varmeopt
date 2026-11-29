@@ -30,11 +30,6 @@ log = logging.getLogger(__name__)
 # så: der er altid den mulighed at sælge den. Samme gulv som Node-RED bruger.
 EXPORT_FLOOR = 0.80
 
-# Lades der fra nettet inden for det her, kan batteriet bruges frit - det
-# bliver alligevel fyldt op igen, også hvis planen når reserven først.
-# Reserven er ikke en mur under varmepumpen.
-CHARGE_SOON_MINUTES = 120
-
 # Rabat på den fremtidige eksportpris. Den er fra Node-RED, hvor den var en
 # forsigtighed: et salg er et gæt om fremtiden og skulle ikke løfte energiens
 # værdi helt op til gættet. Den er stadig den eneste dæmpning på et salg der
@@ -190,11 +185,6 @@ _HOLD_WORDS = frozenset({"holdchrg", "hold"})
 NET = "net"
 BATTERY = "batteri"
 SUN = "sol"
-
-# Ikke en kilde, men en begrundelse - som "eksport". Strømmen kommer fra
-# batteriet, og den er dyr fordi den skal købes fra nettet igen når planen
-# når sin bund.
-BOUGHT_BACK = "købes tilbage"
 
 
 def _number(value: Any) -> float | None:
@@ -368,8 +358,10 @@ class Price:
     Ordforrådet er med vilje lille, for en plan man skal læse en forklaring
     for at forstå, bliver ikke læst:
 
-    ``net`` · ``net, lader op`` · ``batteri`` · ``sol`` · ``eksport`` ·
-    ``købes tilbage``
+    ``net`` · ``net, lader op`` · ``batteri`` · ``sol`` · ``eksport``
+
+    («købes tilbage» var et sjette ord indtil 0.108.0, hvor batteriets pris
+    holdt op med at læse planens bund - se ``Plan._battery_value``.)
 
     ``detail`` er regnestykket bag: hvilken gren der svarede, og med hvilket
     tal. Den står i fejlsøgningsfilen og ingen andre steder. Uden den kan man
@@ -384,9 +376,7 @@ class Price:
     # Begrundelsen forklarer *hvorfor* den koster det den koster; kilden er
     # hvor strømmen fysisk kommer fra, og de to er ikke det samme. En
     # halvtime hvor der eksporteres, henter strømmen i batteriet og koster
-    # den mistede indtægt - kilde ``BATTERY``, begrundelse "eksport". Det
-    # samme gælder "købes tilbage": strømmen kommer fra batteriet, og den
-    # er dyr fordi den skal købes fra nettet når planen når bunden.
+    # den mistede indtægt - kilde ``BATTERY``, begrundelse "eksport".
     source: str = NET
     # Regnestykket bag. Kun til fejlsøgningsfilen.
     detail: str = ""
@@ -463,8 +453,20 @@ class Plan:
         starts_at: float | None = None,
         charge_limits: Limits | None = None,
         export_limits: Limits | None = None,
+        battery_value: float | None = None,
     ) -> None:
         self.slots = slots
+        # Predbats egen værdi af en kilowatt-time på batteriet i halvtimen vi
+        # står i, i kr - ``value_per_kwh_now``. ``None`` når den ikke kendes;
+        # så regnes genanskaffelsen selv. Se ``_battery_value``.
+        #
+        # Nul og negativ er gyldige tal - ved negative priser kan det være
+        # Predbats svar - så kun et tal der slet ikke er et tal, er ukendt.
+        self.battery_value = (
+            float(battery_value)
+            if isinstance(battery_value, (int, float)) and math.isfinite(battery_value)
+            else None
+        )
         # Hvornår række 0 begynder, som epoch-sekunder - halvtimen Predbat
         # stod i da den regnede. ``None`` når planen ikke siger det.
         self.starts_at = starts_at
@@ -504,8 +506,8 @@ class Plan:
         Prisen er derfor den billigste import der er tilbage i horisonten,
         ganget op med tabet hele vejen rundt: bruger vi en kWh nu, skal der
         købes 1/0,832 for at have den igen. Det er den samme tanke som
-        grenene «lades om 40 min» og «købes tilbage om 90 min» bygger på —
-        her er den bare uden en bestemt begivenhed at hænge den op på.
+        Predbats ``value_per_kwh_now`` bygger på - se ``_battery_value``,
+        hvor den er tilbagefaldet når Predbats tal mangler.
 
         Aldrig under eksportgulvet: der er altid den mulighed at sælge.
 
@@ -518,6 +520,24 @@ class Plan:
         if cheapest is None:
             return self.export_floor
         return max(cheapest / self.round_trip, self.export_floor)
+
+    @property
+    def cheapest_import(self) -> float | None:
+        """Den billigste import i hele planen fra halvtime 0."""
+        return self._cheapest_ahead[0] if self._cheapest_ahead else None
+
+    def with_battery_value(self, value: float | None) -> Plan:
+        """Den samme plan med Predbats batteriværdi sat - se ``_battery_value``."""
+        return Plan(
+            self.slots,
+            self.round_trip,
+            self.export_floor,
+            self.empty_percent,
+            starts_at=self.starts_at,
+            charge_limits=self.charge_limits,
+            export_limits=self.export_limits,
+            battery_value=value,
+        )
 
     def __len__(self) -> int:
         return len(self.slots)
@@ -544,6 +564,7 @@ class Plan:
             "start": self.starts_at,
             "ladegrænser": [list(x) for x in self.charge_limits] if self.charge_limits else None,
             "salgsgrænser": [list(x) for x in self.export_limits] if self.export_limits else None,
+            "batteriværdi": self.battery_value,
         }
 
     @classmethod
@@ -585,6 +606,7 @@ class Plan:
                 starts_at=_number(raw.get("start")),
                 charge_limits=limits(raw.get("ladegrænser")),
                 export_limits=limits(raw.get("salgsgrænser")),
+                battery_value=_number(raw.get("batteriværdi")),
             )
         except (TypeError, ValueError, IndexError):
             return None
@@ -604,6 +626,7 @@ class Plan:
         empty_percent: float = BATTERY_EMPTY_PERCENT,
         charge_limits: Limits | None = None,
         export_limits: Limits | None = None,
+        battery_value: float | None = None,
     ) -> Plan:
         """Læs ``predbat.plan_html``'s ``raw.rows``.
 
@@ -640,6 +663,7 @@ class Plan:
             starts_at=_first_half_hour(attributes, rows),
             charge_limits=charge_limits,
             export_limits=export_limits,
+            battery_value=battery_value,
         )
         unknown = sorted({s.state for s in plan.slots if not s.understood})
         if unknown:
@@ -677,6 +701,7 @@ class Plan:
             starts_at=self.starts_at + behind * SLOT_MINUTES * 60,
             charge_limits=self.charge_limits,
             export_limits=self.export_limits,
+            battery_value=self.battery_value,
         )
 
     # ------------------------------------------------------------------ opslag
@@ -685,6 +710,7 @@ class Plan:
         """Planen som almindelige tal — til debug-filen."""
         return {
             "replacement_cost": self.replacement_cost(),
+            "battery_value": self.battery_value,
             "round_trip": self.round_trip,
             "export_floor": self.export_floor,
             "reserve": self.reserve,
@@ -1143,8 +1169,8 @@ class Plan:
         Predbat eksporterer kun ned til det forventede aften- og natforbrug,
         så forbruget indtil et planlagt salg er mindre indtjening. Ligger der
         et salg forude, er prisen det salg - den næste salgsblok, på dens
-        dyreste halvtime. Genkøbet ved næste ladning eller bund regnes først
-        når der ikke er flere salg forude.
+        dyreste halvtime. Ellers er det batteriets værdi - se
+        ``_battery_value``.
 
         Her stod en dag det billigste af salget og genkøbet, og den 14.
         september kl. 12 blev strømmen prissat til 1,84 - genkøbet i morgen
@@ -1159,7 +1185,7 @@ class Plan:
         sold = self._sold_price(slot, next_charge, runs_dry)
         if sold is not None:
             return sold
-        return self._replacement_price(slot, next_charge, runs_dry)
+        return self._battery_value(slot)
 
     def _sold_price(
         self, slot: Slot, next_charge: Slot | None, runs_dry: Slot | None
@@ -1219,110 +1245,58 @@ class Plan:
             + f"{soc:.0f} % ved salget)",
         )
 
-    def _replacement_price(
-        self, slot: Slot, next_charge: Slot | None, runs_dry: Slot | None
-    ) -> Price:
-        """Den anden udvej: læg kilowatt-timen tilbage ved næste væg.
+    def _battery_value(self, slot: Slot) -> Price:
+        """Batteriets værdi når der ikke ligger et salg forude.
 
-        Genkøbet afhænger af priserne *efter* - og det er dem Predbat har
-        planlagt at købe til. Væggen er det der kommer først af en ladning
-        fra nettet og bunden; kun uden nogen af dem bruges den billigste
-        import i horisonten.
+        Det er Predbats egen værdi - ``value_per_kwh_now`` på
+        ``predbat.soc_kw_best``: den billigste import fremover plus tabet ind
+        og ud. Den hænger på de kendte elpriser, ikke på hvor planens kurve
+        tilfældigvis lander.
 
-        Ladningen stod her kun når den lå inden for to timer. Længere ude
-        faldt prisen igennem til den billigste import i hele horisonten, og
-        den 14. september kl. 16 blev strømmen prissat til 1,88 - importen i
-        morgen middag - selv om den kilowatt-time der manglede efter
-        aftenens salg, blev lagt tilbage ved nattens ladning til 1,84 / 0,832
-        = 2,21.
+        Her stod tre grene der læste kurven: «lades om X min» (næste ladning
+        divideret med rundturen), «købes tilbage om X min» (importprisen der
+        hvor kurven når hold-gulvet, uden tab) og genanskaffelsen. Hver for
+        sig rigtige, men hvilken der gjaldt, afhang af om kurven ramte gulvet
+        inden for 2,5 point. Den 29. november kl. 17-18:30 lå Predbats kurve
+        kl. 05:30 skiftevis på 48 og 50 % mod et gulv på 47, og prisen
+        sprang med hver ny plan mellem 2,06 og 2,42 - lige hen over
+        varmepumpens grænse på 2,15. Huset skiftede kilde tre gange på en
+        time og en halv, og pillefyret brændte aftenen igennem. Predbats egen
+        værdi lå i samme tidsrum stille på 2,14 og 2,10.
+
+        Predbats tal gælder nu. Længere fremme lægges forskellen i billigste
+        import til, ganget op med tabet: når de billige timer er passeret,
+        koster det mere at lægge strømmen tilbage. En forskel og ikke et
+        forhold - et forhold sprænges når den billigste time koster 0 eller
+        mindre, og negative timepriser forekommer. Uden Predbats tal er det
+        vores egen genanskaffelse - samme tanke med vores rundtur.
+
+        Aldrig dyrere end at købe den samme kilowatt-time fra nettet i den
+        samme halvtime.
         """
-        # Løber batteriet tørt inden det lades op igen, er dets energi fuldt
-        # disponeret: den kWh vi bruger nu, er præcis den kWh der mangler i
-        # den halvtime hvor planen når sit gulv, og den køber vi fra nettet
-        # til den halvtimes importpris.
-        #
-        # Gulvet er halvtimens eget - Predbats hold-grænse, ellers anlæggets
-        # nulpunkt på 5 % - se ``_floor``. Det er ikke en mur under
-        # varmepumpen i den halvtime vi står i; det siger kun hvornår planen
-        # ikke har mere at give af, og det er dér den manglende kilowatt-time
-        # bliver købt.
-        #
-        # Tømmes batteriet undervejs af en planlagt eksport, er det salget der
-        # gælder - det afgøres i ``_battery_price``, før genkøbet overhovedet
-        # kommer på tale. Uden det blev
-        # aftenen den 3. september prissat til 1,85 - importprisen i bunden
-        # fredag kl. 08:02 - selv om der inden lå en eksport kl. 07:32 til
-        # 1,15. Batteriet løb ikke tørt; det blev solgt.
-        charge = (
-            Price(
-                next_charge.import_price / self.round_trip,
-                BATTERY,
-                BATTERY,
-                detail="lades om "
-                f"{next_charge.minutes_ahead - slot.minutes_ahead} min "
-                f"til {next_charge.import_price:.2f}",
-            )
-            if next_charge is not None and next_charge.import_price is not None
-            else None
-        )
-        # Den kendte påfyldning, ikke bare den billigste i horisonten: det er
-        # *den* pris den kilowatt-time vi bruger nu, bliver lagt tilbage til.
-        # Ligger den snart, gælder den også selv om planen når reserven først
-        # - reserven er ikke en mur, og ladningen fylder hullet.
-        if charge is not None and (
-            next_charge.minutes_ahead - slot.minutes_ahead <= CHARGE_SOON_MINUTES
-        ):
-            return charge
-
-        empty = runs_dry
-        if empty is not None and next_charge is not None and next_charge.index <= empty.index:
-            empty = None
-        # Længere ude gælder ladningen, når planen ikke når bunden før.
-        if empty is None and charge is not None:
-            return charge
-        if empty is not None and empty.import_price is not None:
-            minutes = empty.minutes_ahead - slot.minutes_ahead
-            # Kilden er batteriets, begrundelsen er nettets, og de to skal
-            # ikke slås sammen til ét ord.
-            #
-            # Her stod NET i begge felter en dag, og på skærmen var det
-            # forkert: Predbat står på demand, ladetilstanden er 30 %, og
-            # inverteren leverer. Det *er* batteriet den næste kilowatt-time
-            # kommer fra. At den så koster importprisen i bunden, er en anden
-            # oplysning, og det er præcis derfor de to felter findes - prisen
-            # siger hvad den koster, kilden hvor den kommer fra, og
-            # begrundelsen hvorfor de to ikke følges ad.
-            return Price(
-                empty.import_price,
-                BOUGHT_BACK,
-                BATTERY,
-                detail=f"købes tilbage om {minutes} min "
-                f"til {empty.import_price:.2f}",
-            )
-
-        # Ingen bestemt begivenhed at hænge prisen op på. Så er det
-        # genanskaffelsen i al almindelighed: den billigste import der er
-        # tilbage, ganget op med tabet hele vejen rundt.
-        #
-        # Aldrig dyrere end at købe den samme kilowatt-time fra nettet i den
-        # samme halvtime. Er den billigste fremtidige import dyrere end
-        # prisen nu, giver batteriet ingenting - og så er loftet svaret.
-        # Det er det eneste der overlever fra den gamle "balanceret"-gren.
-        value = self.replacement_cost(slot.index)
+        if self.battery_value is not None:
+            here = self._cheapest_ahead[slot.index] if 0 <= slot.index < len(self) else None
+            first = self.cheapest_import
+            value = self.battery_value
+            detail = f"Predbats batteriværdi {self.battery_value:.2f}"
+            if here is not None and first is not None and here != first:
+                value = self.battery_value + (here - first) / self.round_trip
+                detail += f", ført frem med billigste import ({first:.2f} → {here:.2f})"
+            # Intet eksportgulv her: Predbat har sit eget, og tallet er
+            # Predbats.
+        else:
+            value = self.replacement_cost(slot.index)
+            detail = f"genanskaffelse: billigste import forude / {self.round_trip:.3f}"
         if slot.import_price is not None and slot.import_price < value:
+            what = "Predbats batteriværdi" if self.battery_value is not None else "genanskaffelsen"
             return Price(
                 slot.import_price,
                 BATTERY,
                 BATTERY,
-                detail="genanskaffelsen er dyrere end at købe den nu - "
+                detail=f"{what} er dyrere end at købe den nu - "
                 f"loftet svarer ({slot.import_price:.2f})",
             )
-        return Price(
-            value,
-            BATTERY,
-            BATTERY,
-            detail=f"genanskaffelse: billigste import forude / {self.round_trip:.3f}",
-        )
+        return Price(value, BATTERY, BATTERY, detail=detail)
 
     # -------------------------------------------------------------- planlæg
 

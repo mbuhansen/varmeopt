@@ -143,6 +143,21 @@ DEMAND_FIX_FILE = "demand_fix.json"
 # Nattens gennemgang kører første cyklus efter dette klokkeslæt. Midt om
 # natten, så den ikke falder sammen med en morgenopladning.
 NIGHTLY_HOUR = 3
+# Så længe holdes Predbats batteriværdi, når entiteten ikke svarer. Den
+# flytter sig kun når timen skifter eller nye priser kommer, og den 29.
+# november var den væk i over en time ad gangen.
+BATTERY_VALUE_HOLD_SECONDS = 3 * 3600
+
+
+def _attribute_number(attributes: Any, key: str) -> float | None:
+    """Et tal fra en attribut, eller ``None`` når det ikke er et tal."""
+    if not isinstance(attributes, dict):
+        return None
+    try:
+        value = float(attributes.get(key))
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
 
 def _clock_ahead(minutes: float, now: float | None = None) -> str:
     """Så mange minutter frem som et klokkeslæt på væggen.
@@ -403,6 +418,9 @@ class Varmeopt:
         self._last_status_warning: str | None = None
         self._warned_limit_unit = False
         self._warned_limits: set[str] = set()
+        # Predbats batteriværdi i kr og hvornår den sidst blev set - se
+        # ``_battery_value``.
+        self._battery_value_seen: tuple[float, float, float | None] | None = None
         self._warned_horizon = False
         self._warned_losses = False
         self._warned_hp_cop = False
@@ -1466,6 +1484,43 @@ class Varmeopt:
             return None
         return value
 
+    async def _battery_value(
+        self, ha: HomeAssistant, plan: Plan | None = None
+    ) -> float | None:
+        """Predbats værdi af en kilowatt-time på batteriet, i kr.
+
+        Attributten ``value_per_kwh_now`` i øre. Predbat melder den
+        «unavailable» i perioder - den 29. november i to af eftermiddagens
+        timer - og et fald til vores egen genanskaffelse midt i en aften er
+        selv et spring. Den sidste værdi holdes derfor i
+        ``BATTERY_VALUE_HOLD_SECONDS``; den flytter sig kun når timen skifter
+        eller morgendagens priser kommer.
+
+        En holdt værdi følger planen: står Predbats tal stille mens nattens
+        billige halvtime passerer, lægges stigningen i planens billigste
+        import til, ganget op med tabet - samme fremføring som
+        ``Plan._battery_value``. Nul og negativ er gyldige svar.
+        """
+        now = time.time()
+        cheapest = plan.cheapest_import if plan is not None else None
+        entity_id = self.options.entity_predbat_battery_value
+        state = await self._state(ha, entity_id) if entity_id else None
+        value = (
+            _attribute_number(state.attributes, "value_per_kwh_now")
+            if state is not None
+            else None
+        )
+        if value is not None:
+            self._battery_value_seen = (value / 100, now, cheapest)
+            return value / 100
+        if self._battery_value_seen is not None:
+            kept, at, then = self._battery_value_seen
+            if now - at <= BATTERY_VALUE_HOLD_SECONDS:
+                if plan is not None and cheapest is not None and then is not None:
+                    return kept + (cheapest - then) / plan.round_trip
+                return kept
+        return None
+
     async def _limits(self, ha: HomeAssistant, entity_id: str) -> Limits | None:
         """Predbats grænse som trappe over tid - se ``limit_series``.
 
@@ -1992,6 +2047,7 @@ class Varmeopt:
             charge_limits=await self._limits(ha, self.options.entity_predbat_charge_limit),
             export_limits=await self._limits(ha, self.options.entity_predbat_export_limit),
         ).aligned(slot_start(time.time()))
+        plan = plan.with_battery_value(await self._battery_value(ha, plan))
         if not len(plan):
             log.warning(
                 "kunne ikke læse Predbats plan fra %s", self.options.entity_predbat_plan

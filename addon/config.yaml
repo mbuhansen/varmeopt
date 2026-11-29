@@ -1,5 +1,5 @@
 name: Varmeopt
-version: "0.107.0"
+version: "0.108.0"
 slug: varmeopt
 description: Prisstyret optimering af varmepumpe, pillefyr og elpatroner, planlagt mod Predbat
 url: https://github.com/mbuhansen/varmeopt
@@ -38,6 +38,7 @@ options:
   entity_prices_locked: ""
   entity_predbat_charge_limit: predbat.best_charge_limit
   entity_predbat_export_limit: predbat.best_export_limit
+  entity_predbat_battery_value: predbat.soc_kw_best
   battery_empty_percent: 5
   plan_max_age_minutes: 60
   entity_battery_power: sensor.hostname_scb_5313dd_battery_power
@@ -137,6 +138,7 @@ schema:
   entity_prices_locked: str?
   entity_predbat_charge_limit: str?
   entity_predbat_export_limit: str?
+  entity_predbat_battery_value: str?
   battery_empty_percent: float(0,100)?
   plan_max_age_minutes: float(5,1440)
   entity_battery_power: str?

@@ -99,6 +99,10 @@ _DEFAULTS: dict[str, object] = {
     # den bliver aldrig solgt, og så er salget ikke et alternativ til at
     # bruge den.
     "entity_predbat_export_limit": "predbat.best_export_limit",
+    # Predbats egen værdi af en kilowatt-time på batteriet, i øre, som
+    # attributten ``value_per_kwh_now``. Det er den batteriets strøm prissættes
+    # med, når der ikke ligger et salg forude - se ``Plan.battery_value``.
+    "entity_predbat_battery_value": "predbat.soc_kw_best",
     # Hvornår batteriet er tomt. Det er anlæggets eget nulpunkt og ikke
     # Predbats reserve: reserven på 12-15 % er energi der er gemt til
     # uplanlagt forbrug, og en varmepumpe der starter, er uplanlagt forbrug.
@@ -378,6 +382,7 @@ class Options:
     entity_prices_locked: str
     entity_predbat_charge_limit: str
     entity_predbat_export_limit: str
+    entity_predbat_battery_value: str
     battery_empty_percent: float
     plan_max_age_minutes: float
     entity_battery_power: str

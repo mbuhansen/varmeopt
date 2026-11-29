@@ -1161,16 +1161,23 @@ class BatteryPlateauTest(unittest.TestCase):
             demand_kw=2.0,
         )
 
-    def test_the_plateau_really_is_flat_and_above_the_evening(self):
-        # Selve forudsætningen. Holder den ikke, siger de to næste ingenting.
+    def test_the_plateau_is_flat_at_the_battery_s_value(self):
+        # Siden 0.108.0 er natten ikke længere «købes tilbage til 1,90» i
+        # bunden, men batteriets værdi: den billigste import der er tilbage
+        # (ladningen til 1,08) plus tabet. Den er stadig flad natten igennem,
+        # og nu under aftenens eksport - så plateauet kan slet ikke trække
+        # strækket med sig.
         p = self.battery_plan()
         aften = p.marginal(450)
         natten = [p.marginal(m) for m in range(570, 901, 30)]
 
         self.assertEqual(aften.reason, "eksport")
-        self.assertEqual({pris.reason for pris in natten}, {"købes tilbage"})
-        self.assertEqual({round(pris.kr_per_kwh, 6) for pris in natten}, {1.9})
-        self.assertGreater(natten[0].kr_per_kwh, aften.kr_per_kwh)
+        self.assertEqual({pris.reason for pris in natten}, {"batteri"})
+        self.assertEqual(
+            {round(pris.kr_per_kwh, 6) for pris in natten},
+            {round(1.08 / p.round_trip, 6)},
+        )
+        self.assertLess(natten[0].kr_per_kwh, aften.kr_per_kwh)
 
     def test_an_export_and_a_buy_back_are_not_one_peak(self):
         # Låsen slutter med eksporten kl. 19-21, ikke med plateauet. Uden

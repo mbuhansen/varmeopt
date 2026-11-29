@@ -275,7 +275,6 @@ class PredbatLimitsTest(unittest.TestCase):
         p = self.predbat()
 
         self.assertEqual(p.reserve, 21)
-        self.assertEqual(p.marginal(540).reason, "købes tilbage")
 
     def test_the_charge_limit_says_there_is_no_bottom_at_nine(self):
         p = self.predbat(charge_limits=limit_series(self.CHARGE))
@@ -329,9 +328,10 @@ class PredbatLimitsTest(unittest.TestCase):
             charge_limits=limit_series(hold),
         )
 
-        now = p.marginal(0)
-        self.assertEqual(now.reason, "købes tilbage")
-        self.assertAlmostEqual(now.kr_per_kwh, 1.96, places=3)
+        # Hold-grænsen er stadig en bund - for salgene. Prisen er siden
+        # 0.108.0 batteriets værdi, ikke importen i hold-halvtimen.
+        self.assertEqual(p._runs_dry(p.slots[0]).index, 2)
+        self.assertEqual(p.marginal(0).reason, BATTERY)
 
     def test_a_sale_is_measured_at_its_own_half_hour(self):
         # 25 % nu, solen fylder til 80 % før et salg ned til 30 %: den
@@ -405,9 +405,11 @@ class November10Test(unittest.TestCase):
             charge_limits=limit_series(charge),
         )
 
-        evening = p.marginal(0)
-        self.assertEqual(evening.reason, "købes tilbage")
-        self.assertAlmostEqual(evening.kr_per_kwh, 3.25, places=3)
+        # Grænsen nås i den første hold-halvtime kl. 21, ikke kl. 00. Siden
+        # 0.108.0 sætter bunden ikke prisen, men den er stadig grænsen for
+        # hvilke salg der tæller.
+        self.assertEqual(p._runs_dry(p.slots[0]).index, 8)
+        self.assertEqual(p.marginal(0).reason, BATTERY)
 
     def test_a_hold_at_the_plants_own_floor_keeps_the_small_tolerance(self):
         # Intet hold-gulv (grænsen 0): gulvet er 5 %, og 7 % er ikke bunden.
@@ -581,14 +583,13 @@ class MarginalTest(unittest.TestCase):
 
         price = p.marginal(0, grid=Grid(battery_power=3000))
 
-        # Den kendte påfyldning, ikke bare den billigste i horisonten:
-        # bruger vi en kWh nu og fylder den på om en halv time, koster den
-        # hvad *den* påfyldning koster - og der skal købes 1/0,832 for at
-        # få 1 igen.
+        # Uden Predbats værdi er det vores egen genanskaffelse: 0,40 / 0,832
+        # - men aldrig under eksportgulvet. Med Predbats værdi står den som
+        # Predbat siger; se ``BatteryValueTest``.
         self.assertAlmostEqual(
-            price.kr_per_kwh, 0.40 / BATTERY_ROUND_TRIP, places=9
+            price.kr_per_kwh, max(0.40 / BATTERY_ROUND_TRIP, EXPORT_FLOOR), places=9
         )
-        self.assertIn("lades om", price.detail)
+        self.assertIn("genanskaffelse", price.detail)
 
     def test_a_planned_discharge_is_not_read_as_a_charge(self):
         # "dischrg" indeholder "chrg". Uden afladningstesten først blev hver
@@ -656,7 +657,7 @@ class MarginalTest(unittest.TestCase):
         self.assertAlmostEqual(
             price.kr_per_kwh, 0.85 / BATTERY_ROUND_TRIP, places=9
         )
-        self.assertIn("lades om", price.detail)
+        self.assertIn("genanskaffelse", price.detail)
 
     def test_a_plain_export_sells_the_battery(self):
         # "exp" tømmer batteriet ud på nettet. Tager varmepumpen en
@@ -766,11 +767,12 @@ class MarginalTest(unittest.TestCase):
         self.assertAlmostEqual(price.kr_per_kwh, 1.00 / BATTERY_ROUND_TRIP, places=9)
         self.assertIn("genanskaffelse", price.detail)
 
-    def test_a_battery_that_runs_dry_costs_what_it_takes_to_buy_back(self):
+    def test_a_battery_that_runs_dry_is_still_worth_its_replacement(self):
         # Batteriet dækker huset nu, men planen viser det i bund længe før
-        # det lades igen. Så er den kWh vi bruger nu, præcis den kWh vi
-        # køber til 1,73 når batteriet står tomt - ikke de 1,00 den
-        # kostede engang. Gennemsnittet er sunk cost.
+        # det lades igen. Før 0.108.0 blev den kWh vi bruger nu, «købt
+        # tilbage» til 1,73 i bunden. Den gren hang på om kurven ramte gulvet,
+        # og det vippede fra plan til plan (29. november). Nu er det
+        # batteriets værdi: billigste import der er tilbage, plus tabet.
         p = plan(
             row(soc=37, import_rate=190),
             row(soc=20, import_rate=180),
@@ -783,8 +785,8 @@ class MarginalTest(unittest.TestCase):
 
         price = p.marginal(0, grid=Grid(battery_power=3000))
 
-        self.assertAlmostEqual(price.kr_per_kwh, 1.73, places=9)
-        self.assertIn("købes tilbage om 60 min", price.detail)
+        self.assertAlmostEqual(price.kr_per_kwh, 0.85 / BATTERY_ROUND_TRIP, places=9)
+        self.assertEqual(price.reason, BATTERY)
 
     def test_energy_the_plan_sells_before_it_runs_dry_costs_the_export(self):
         # Batteriet når bunden inden det lades - men det er en planlagt
@@ -808,9 +810,9 @@ class MarginalTest(unittest.TestCase):
         self.assertAlmostEqual(price.kr_per_kwh, 1.15 * 0.90, places=9)
         self.assertIn("eksport", price.reason)
 
-    def test_without_a_sale_first_it_is_still_bought_back(self):
-        # Samme plan uden eksporten: så er bunden en bund, og den kWh vi
-        # bruger nu, køber vi fra nettet når den mangler.
+    def test_without_a_sale_first_it_is_the_battery_s_value(self):
+        # Samme plan uden eksporten: bunden ændrer ikke prisen længere - det
+        # er batteriets værdi, ikke importen der hvor kurven når gulvet.
         p = plan(
             row(soc=37, import_rate=190),
             row(soc=30, import_rate=180),
@@ -822,8 +824,8 @@ class MarginalTest(unittest.TestCase):
 
         price = p.marginal(0, grid=Grid(battery_power=3000))
 
-        self.assertAlmostEqual(price.kr_per_kwh, 1.85, places=9)
-        self.assertIn("købes tilbage", price.detail)
+        self.assertAlmostEqual(price.kr_per_kwh, 0.85 / BATTERY_ROUND_TRIP, places=9)
+        self.assertIn("genanskaffelse", price.detail)
 
     def test_a_sale_on_the_other_side_of_the_bottom_is_not_an_alternative(self):
         # Natten til den 9. september lå batteriet på 32 % kl. 03:20, og
@@ -846,13 +848,12 @@ class MarginalTest(unittest.TestCase):
         price = p.marginal(0, grid=Grid(battery_power=3000))
 
         self.assertEqual(p.reserve, 9)
-        self.assertAlmostEqual(price.kr_per_kwh, 2.23, places=9)
-        self.assertIn("købes tilbage om 60 min", price.detail)
-        # Kilden er stadig batteriets: Predbat står på demand, og
-        # inverteren leverer. Det er *prisen* der kommer fra nettet, og den
-        # oplysning hører til i begrundelsen - ikke i kilden.
+        # Salget på den anden side af bunden tæller ikke. Prisen er
+        # batteriets værdi - siden 0.108.0 ikke længere importen i bunden.
+        self.assertNotEqual(price.reason, "eksport")
+        self.assertAlmostEqual(price.kr_per_kwh, 1.00 / BATTERY_ROUND_TRIP, places=9)
         self.assertEqual(price.source, BATTERY)
-        self.assertEqual(price.reason, "købes tilbage")
+        self.assertEqual(price.reason, BATTERY)
 
     def test_a_bottom_after_the_sale_does_not_block_it(self):
         # Bunden spærrer kun for det der ligger bagved den. Kommer salget
@@ -885,7 +886,7 @@ class MarginalTest(unittest.TestCase):
         price = p.marginal(0, grid=Grid(battery_power=3000))
 
         self.assertAlmostEqual(price.kr_per_kwh, 0.85 / BATTERY_ROUND_TRIP, places=9)
-        self.assertIn("lades om 150 min", price.detail)
+        self.assertIn("genanskaffelse", price.detail)
 
     def test_a_maxed_inverter_is_not_a_reason_to_price_at_the_grid(self):
         # Her stod det modsatte: importerede måleren mens batteriet
@@ -1015,8 +1016,9 @@ class MarginalTest(unittest.TestCase):
 
         price = p.marginal(0, grid=Grid(battery_power=3000))
 
-        self.assertAlmostEqual(price.kr_per_kwh, 2.50 / BATTERY_ROUND_TRIP, places=9)
-        self.assertIn("lades om", price.detail)
+        # Ikke salget (2,10 × 0,90): batteriets værdi, loftet af nettet nu.
+        self.assertNotEqual(price.reason, "eksport")
+        self.assertAlmostEqual(price.kr_per_kwh, 2.00, places=9)
 
     def test_the_morning_of_14_september(self):
         # Kl. 06:29 lå der to salg i samme stræk, uden at batteriet blev
@@ -1558,3 +1560,93 @@ class ReplacementCostTest(unittest.TestCase):
             via_battery.kr_per_kwh / now.kr_per_kwh, 1 / BATTERY_ROUND_TRIP, places=6
         )
 
+
+
+class BatteryValueTest(unittest.TestCase):
+    """Batteriets strøm prissættes af kendte priser, ikke af kurvens bund.
+
+    Den 29. november kl. 17-18:30 lå Predbats kurve kl. 05:30 skiftevis på
+    48 og 50 % mod et hold-gulv på 47. Ramte den inden for 2,5 point, var
+    strømmen «købes tilbage» til 2,10; ellers «lades om 330 min» til
+    1,98 / 0,867 = 2,29. Varmepumpens grænse lå på 2,15, og huset skiftede
+    kilde tre gange på en time og en halv.
+    """
+
+    MIDNIGHT = "2026-11-29T00:00:00+0100"
+
+    def tonight(self, soc_at_hold, battery_value=None):
+        # Fra kl. 17:30: aftenen på batteriet, hold kl. 23-03 ned til 47 %,
+        # så ladning til 1,98 og en dag på batteriet igen.
+        demand = list(zip(range(360, 250, -10), (68, 67, 66, 64, 61, 58, 56, 54, 52, 51, 50)))
+        rows = [row(state="demand", import_rate=rate, soc=soc) for rate, soc in demand]
+        rows += [row(state="holdchrg", import_rate=210, soc=soc_at_hold) for _ in range(8)]
+        rows += [row(state="chrg", import_rate=198, soc=61), row(state="chrg", import_rate=198, soc=66)]
+        rows += [row(state="demand", import_rate=290, soc=soc) for soc in (63, 60, 57, 54)]
+        rows = [dict(r, slot_minute=1050 + 30 * i) for i, r in enumerate(rows)]
+        hold = {"results": {
+            "2026-11-29T00:00:00+0100": 0,
+            "2026-11-29T23:00:00+0100": 47,
+            "2026-11-30T03:00:00+0100": 0,
+        }}
+        extra = {} if battery_value is None else {"battery_value": battery_value}
+        return Plan.from_predbat(
+            {"raw": {"rows": rows, "time": self.MIDNIGHT}},
+            charge_limits=limit_series(hold),
+            **extra,
+        )
+
+    def test_the_curve_touching_the_floor_does_not_move_the_price(self):
+        # Rød før 0.108.0: 48 % gav 2,10 «købes tilbage», 50 % gav 2,38.
+        touching = self.tonight(48).marginal(0)
+        clear = self.tonight(50).marginal(0)
+
+        self.assertEqual(touching.source, BATTERY)
+        self.assertAlmostEqual(touching.kr_per_kwh, clear.kr_per_kwh, places=9)
+        self.assertAlmostEqual(touching.kr_per_kwh, 1.98 / BATTERY_ROUND_TRIP, places=9)
+
+    def test_predbat_s_value_is_the_price_now(self):
+        for soc in (48, 50):
+            price = self.tonight(soc, battery_value=2.10).marginal(0)
+            self.assertAlmostEqual(price.kr_per_kwh, 2.10, places=9)
+            self.assertEqual(price.reason, BATTERY)
+            self.assertIn("Predbats batteriværdi", price.detail)
+
+    def test_the_value_follows_the_known_prices_forward(self):
+        # Billigst 1,00 i halvtime 2, bagefter 2,00. Når den billige halvtime
+        # er passeret, koster det 1,00 mere - ganget op med tabet - at lægge
+        # strømmen tilbage.
+        p = plan(
+            row(import_rate=300),
+            row(import_rate=300),
+            row(import_rate=100),
+            row(import_rate=300),
+            row(import_rate=200),
+        )
+        p = Plan(p.slots, p.round_trip, battery_value=1.20)
+
+        self.assertAlmostEqual(p.marginal(0).kr_per_kwh, 1.20, places=9)
+        self.assertAlmostEqual(p.marginal(60).kr_per_kwh, 1.00, places=9)  # loftet: nettet nu
+        self.assertAlmostEqual(p.marginal(90).kr_per_kwh, 1.20 + 1.00 / p.round_trip, places=9)
+        self.assertAlmostEqual(p.marginal(120).kr_per_kwh, 2.00, places=9)  # loftet
+
+    def test_a_sale_ahead_still_comes_first(self):
+        p = plan(row(), row(state="exp", export_rate=300, soc=40))
+        p = Plan(p.slots, p.round_trip, battery_value=1.20)
+
+        price = p.marginal(0, grid=Grid(battery_power=3000))
+
+        self.assertEqual(price.reason, EXPORT_REASON)
+        self.assertAlmostEqual(price.kr_per_kwh, 3.00 * 0.90, places=9)
+
+    def test_the_value_survives_the_logbook(self):
+        p = self.tonight(48, battery_value=2.14)
+        again = Plan.from_replay(p.to_replay())
+
+        self.assertEqual(again.battery_value, 2.14)
+        self.assertAlmostEqual(again.marginal(0).kr_per_kwh, 2.14, places=9)
+
+    def test_the_value_survives_alignment(self):
+        p = self.tonight(48, battery_value=2.14)
+        later = p.aligned(p.starts_at + 1800)
+
+        self.assertEqual(later.battery_value, 2.14)

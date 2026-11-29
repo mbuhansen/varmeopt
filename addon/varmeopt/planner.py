@@ -1598,7 +1598,9 @@ class Planner:
         hysteresen, låsen rakte til kl. 07:30, og én blok om formiddagen
         brændte hele natten. En eksport og et genkøb er to forskellige
         begivenheder, og de skal ikke lægges sammen til én top, selv om de
-        tilfældigvis koster det samme.
+        tilfældigvis koster det samme. (Siden 0.108.0 findes «købes tilbage»
+        ikke længere - batteriet prissættes af sin værdi - men bruddet på
+        begrundelsen gælder stadig mellem eksport, net og batteri.)
 
         **Men kun når de tilfældigvis koster det samme.** Her brød
         begrundelsen toppen uanset hvad der lå bagved, og det kostede den
