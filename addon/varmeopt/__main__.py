@@ -2019,61 +2019,55 @@ class Varmeopt:
     async def _read_prices(
         self, ha: HomeAssistant | None, lookup: Any
     ) -> dict[str, Any]:
-        """Marginalprisen nu og fremad, og hvad varmen dermed koster."""
+        """Marginalprisen nu og fremad, og hvad varmen dermed koster.
+
+        Planen kommer fra den kilde ``plan_source`` vælger - Predbat eller
+        Energy-pilot. Den anden regnes også, når den kan læses, men kun til
+        sammenligningen under ``plan_compare``: den afgør intet.
+        """
         if ha is None:
             return {}
 
-        state = await self._state(ha, self.options.entity_predbat_plan)
-        if state is None:
+        primary = self.options.plan_source
+        other = "predbat" if primary == "energy_pilot" else "energy_pilot"
+        read = await self._read_plan(ha, primary)
+        compare = await self._read_plan(ha, other, quiet=True)
+        if read is None:
             return {}
+        plan, stamp = read
 
-        # En forældet plan er farligere end ingen plan: priserne ser
-        # gyldige ud, så vagten går igennem alle porte på tal fra et
-        # andet tidspunkt.
-        age = state.age_seconds()
-        if age is not None and age > self.options.plan_max_age_minutes * 60:
-            log.warning(
-                "Predbats plan er %.0f min gammel - regner uden den", age / 60
-            )
-            return {}
-
-        # Række 0 er den halvtime Predbat stod i da den regnede. Lige efter et
-        # halvtimeskift er det den forrige, og planens minutter tæller fra den
-        # halvtime vi står i - se ``Plan.aligned``.
-        plan = Plan.from_predbat(
-            state.attributes,
-            trip=await self._round_trip(ha),
-            empty_percent=self.options.battery_empty_percent,
-            charge_limits=await self._limits(ha, self.options.entity_predbat_charge_limit),
-            export_limits=await self._limits(ha, self.options.entity_predbat_export_limit),
-        ).aligned(slot_start(time.time()))
-        plan = plan.with_battery_value(await self._battery_value(ha, plan))
-        if not len(plan):
-            log.warning(
-                "kunne ikke læse Predbats plan fra %s", self.options.entity_predbat_plan
-            )
-            return {}
-
-        # Rækker Predbats plan længere end vi kigger, ser vi ikke enden på
-        # det dyre. Så bliver strækket afkortet, behovet for lille, og
-        # blokken for kort - og intet siger det. Sig det én gang.
+        # Rækker planen længere end vi kigger, ser vi ikke enden på det
+        # dyre. Så bliver strækket afkortet, behovet for lille, og blokken
+        # for kort - og intet siger det. Sig det én gang.
         if plan.horizon_minutes > self.planner.horizon_minutes and not self._warned_horizon:
             self._warned_horizon = True
             log.warning(
-                "Predbats plan rækker %.0f timer, men horisonten er %.0f - "
+                "planen rækker %.0f timer, men horisonten er %.0f - "
                 "det dyre stræk bliver afkortet, og opladningen for lille. "
                 "Sæt planner_horizon_hours op i add-on'ens indstillinger.",
                 plan.horizon_minutes / 60,
                 self.planner.horizon_minutes / 60,
             )
 
-        grid = Grid(
+        measured = Grid(
             battery_power=await self._number(ha, self.options.entity_battery_power) or 0.0,
             grid_power=await self._number(ha, self.options.entity_grid_power) or 0.0,
             pv_power=await self._number(ha, self.options.entity_pv_power) or 0.0,
             inverter_ac=await self._number(ha, self.options.entity_inverter_ac) or 0.0,
-            discharge_floor=await self._charge_limit(ha),
         )
+        # Gulvet er Predbats grænse lige nu - den Predbat har skrevet til
+        # inverteren. Energy-pilot har ingen sådan entitet; dens hold står i
+        # planens egen trappe (``Plan.from_energy_pilot``), og en Predbat-
+        # grænse lagt oven på den ville være en anden plans gulv.
+        predbat_floor = await self._charge_limit(ha)
+
+        def grid_for(source: str) -> Grid:
+            return replace(
+                measured,
+                discharge_floor=predbat_floor if source == "predbat" else None,
+            )
+
+        grid = grid_for(primary)
         now = plan.marginal(0, grid=grid)
         if now is None:
             return {}
@@ -2084,14 +2078,18 @@ class Varmeopt:
         # dokumentationen. Siger de to noget forskelligt om den halvtime vi
         # står i, er det os der læser planen forkert.
         status = await self._state(ha, self.options.entity_predbat_status)
-        if status is not None and plan.slots:
+        if status is not None and plan.slots and primary == "predbat":
             self._check_predbat_status(status.state, plan.slots[0], now)
 
         return {
             "plan": plan,
-            # Hvornår Predbat sidst regnede. Den flytter sig hver gang, og det
-            # er den takt en blok skal lægges i - se ``ChargePlan.update``.
-            "plan_stamp": state.last_updated or state.last_changed,
+            # Hvornår planen sidst blev regnet. Den flytter sig hver gang, og
+            # det er den takt en blok skal lægges i - se ``ChargePlan.update``.
+            "plan_stamp": stamp,
+            "plan_source": primary,
+            "plan_compare": self._plan_compare(
+                other, compare, plan, grid, grid_for(other)
+            ),
             "price_now": now,
             "grid": grid,
             "predbat_status": status.state if status is not None else None,
@@ -2099,6 +2097,108 @@ class Varmeopt:
                 now.kr_per_kwh, lookup.cop if lookup is not None else None
             ),
             "pellet_price": self.options.pellet_kwh_price,
+        }
+
+    async def _read_plan(
+        self, ha: HomeAssistant, source: str, quiet: bool = False
+    ) -> tuple[Plan, str | None] | None:
+        """Planen fra én kilde, rettet ind efter halvtimen vi står i.
+
+        Svaret er planen og dens tidsstempel - den takt en blok bekræftes i,
+        se ``ChargePlan.update``. ``None`` når kilden ikke kan læses, er for
+        gammel eller er tom. ``quiet`` er sammenligningen: den må ikke fylde
+        loggen med advarsler om en kilde der ikke bruges.
+        """
+        entity_id = (
+            self.options.entity_energy_pilot
+            if source == "energy_pilot"
+            else self.options.entity_predbat_plan
+        )
+        name = "Energy-pilots" if source == "energy_pilot" else "Predbats"
+        if not entity_id:
+            return None
+        state = await self._state(ha, entity_id)
+        if state is None:
+            return None
+
+        # En forældet plan er farligere end ingen plan: priserne ser
+        # gyldige ud, så vagten går igennem alle porte på tal fra et
+        # andet tidspunkt.
+        #
+        # Energy-pilot skriver kun sin sensor når noget har ændret sig. Det
+        # gør planen ved hver omregning - ladetilstand og forbrug flytter
+        # sig - så en sensor der står stille i en time, er en Energy-pilot
+        # der er gået i stå.
+        age = state.age_seconds()
+        if age is not None and age > self.options.plan_max_age_minutes * 60:
+            if not quiet:
+                log.warning("%s plan er %.0f min gammel - regner uden den", name, age / 60)
+            return None
+
+        # Række 0 er den halvtime planen stod i da den blev regnet. Lige
+        # efter et halvtimeskift er det den forrige, og planens minutter
+        # tæller fra den halvtime vi står i - se ``Plan.aligned``.
+        trip = await self._round_trip(ha)
+        if source == "energy_pilot":
+            # Rundturen læses stadig af Predbats tal: de beskriver det samme
+            # fysiske batteri, og uden dem bruges add-on'ens egne.
+            plan = Plan.from_energy_pilot(
+                state.attributes,
+                trip=trip,
+                empty_percent=self.options.battery_empty_percent,
+            ).aligned(slot_start(time.time()))
+            # Energy-pilot har ingen pendant til Predbats batteriværdi;
+            # uden den regnes genanskaffelsen af planen selv.
+        else:
+            plan = Plan.from_predbat(
+                state.attributes,
+                trip=trip,
+                empty_percent=self.options.battery_empty_percent,
+                charge_limits=await self._limits(ha, self.options.entity_predbat_charge_limit),
+                export_limits=await self._limits(ha, self.options.entity_predbat_export_limit),
+            ).aligned(slot_start(time.time()))
+            plan = plan.with_battery_value(await self._battery_value(ha, plan))
+        if not len(plan):
+            if not quiet:
+                log.warning("kunne ikke læse %s plan fra %s", name, entity_id)
+            return None
+        return plan, state.last_updated or state.last_changed
+
+    @staticmethod
+    def _plan_compare(
+        source: str,
+        read: tuple[Plan, str | None] | None,
+        plan: Plan,
+        grid: Grid,
+        their_grid: Grid,
+    ) -> dict[str, Any] | None:
+        """Den anden kildes priser ved siden af de rigtige - kun til visning.
+
+        Samme halvtimer og samme målinger, så forskellen er planerne og
+        intet andet. Uden en anden kilde er der intet at sammenligne.
+        """
+        if read is None:
+            return None
+        theirs, stamp = read
+        rows = []
+        for hours in (0, 2, 4, 6, 12):
+            ours = plan.marginal(hours * 60, grid=grid if hours == 0 else None)
+            them = theirs.marginal(hours * 60, grid=their_grid if hours == 0 else None)
+            rows.append(
+                {
+                    "timer": hours,
+                    "her": _round(ours.kr_per_kwh, 3) if ours is not None else None,
+                    "her_hvorfor": ours.reason if ours is not None else None,
+                    "der": _round(them.kr_per_kwh, 3) if them is not None else None,
+                    "der_hvorfor": them.reason if them is not None else None,
+                }
+            )
+        return {
+            "kilde": source,
+            "tidsstempel": stamp,
+            "horisont_timer": round(theirs.horizon_minutes / 60, 1),
+            "rækker": rows,
+            "plan": theirs.to_raw(),
         }
 
     @staticmethod

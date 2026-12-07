@@ -103,6 +103,14 @@ _DEFAULTS: dict[str, object] = {
     # attributten ``value_per_kwh_now``. Det er den batteriets strøm prissættes
     # med, når der ikke ligger et salg forude - se ``Plan.battery_value``.
     "entity_predbat_battery_value": "predbat.soc_kw_best",
+    # Hvor planen og priserne kommer fra: «predbat» eller «energy_pilot».
+    # Energy-pilots plan læses af ``entity_energy_pilot``. Den anden kilde
+    # regnes alligevel, når den kan læses, og vises ved siden af - så de
+    # to kan sammenlignes før der skiftes.
+    "plan_source": "predbat",
+    # Energy-pilots egen sensor. Planen står i attributten ``plan``, én
+    # række pr. time. Tom betyder at Energy-pilot ikke læses.
+    "entity_energy_pilot": "sensor.energipilot",
     # Hvornår batteriet er tomt. Det er anlæggets eget nulpunkt og ikke
     # Predbats reserve: reserven på 12-15 % er energi der er gemt til
     # uplanlagt forbrug, og en varmepumpe der starter, er uplanlagt forbrug.
@@ -357,6 +365,17 @@ def _as_bool(value: object) -> bool:
     return str(value).strip().lower() in ("1", "true", "yes", "on", "ja")
 
 
+PLAN_SOURCES = ("predbat", "energy_pilot")
+
+
+def _plan_source(value: object) -> str:
+    """Planens kilde. Et ord vi ikke kender, er Predbat - som før."""
+    word = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if word in ("energypilot", "energipilot"):
+        word = "energy_pilot"
+    return word if word in PLAN_SOURCES else "predbat"
+
+
 @dataclass(frozen=True)
 class Options:
     log_level: str
@@ -383,6 +402,8 @@ class Options:
     entity_predbat_charge_limit: str
     entity_predbat_export_limit: str
     entity_predbat_battery_value: str
+    plan_source: str
+    entity_energy_pilot: str
     battery_empty_percent: float
     plan_max_age_minutes: float
     entity_battery_power: str
@@ -558,6 +579,7 @@ class Options:
             auto_update=_as_bool(values["auto_update"]),
             demand_correction_enabled=_as_bool(values["demand_correction_enabled"]),
             radiator_rooms=str(values["radiator_rooms"] or ""),
+            plan_source=_plan_source(values["plan_source"]),
             control_enabled=_as_bool(values["control_enabled"]),
             dhw_setpoint=float(values["dhw_setpoint"]),
             tank_liters=int(values["tank_liters"]),

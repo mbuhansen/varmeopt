@@ -1411,7 +1411,56 @@ def _price_section(status: dict[str, Any]) -> str:
             )
 
     dl = "".join(f"<dt>{_esc(k)}</dt><dd>{v}</dd>" for k, v in rows)
-    return f'<h2>Pris og valg</h2>{badge}<div class="card"><dl>{dl}</dl></div>'
+    return (
+        f'<h2>Pris og valg</h2>{badge}<div class="card"><dl>{dl}</dl></div>'
+        + _compare_section(status)
+    )
+
+
+_SOURCE_NAMES = {"predbat": "Predbat", "energy_pilot": "Energy-pilot"}
+
+
+def _compare_section(status: dict[str, Any]) -> str:
+    """Den anden plans marginalpris ved siden af den der bruges.
+
+    Kun til at se på: tallene i højre kolonne afgør intet. De er regnet med
+    de samme målinger og den samme kode, så en forskel er planernes - ikke
+    to måder at regne på.
+    """
+    compare = status.get("plan_compare")
+    if not isinstance(compare, dict) or not compare.get("rækker"):
+        return ""
+    ours = _SOURCE_NAMES.get(str(status.get("plan_source")), "Planen")
+    theirs = _SOURCE_NAMES.get(str(compare.get("kilde")), "Den anden")
+
+    def cell(value: Any, why: Any) -> str:
+        if value is None:
+            return "<td>–</td>"
+        return (
+            f"<td>{value:.2f} <span style='color:var(--muted)'>"
+            f"{_esc(why or '')}</span></td>"
+        )
+
+    def label(hours: Any) -> str:
+        return "Nu" if hours == 0 else f"Om {hours} t"
+
+    body = "".join(
+        f"<tr><td>{label(r.get('timer'))}</td>"
+        + cell(r.get("her"), r.get("her_hvorfor"))
+        + cell(r.get("der"), r.get("der_hvorfor"))
+        + "</tr>"
+        for r in compare["rækker"]
+    )
+    return (
+        f"<h2>{_esc(ours)} mod {_esc(theirs)}</h2>"
+        '<div class="card"><table>'
+        f"<tr><th></th><th>{_esc(ours)} (bruges)</th><th>{_esc(theirs)}</th></tr>"
+        f"{body}</table>"
+        f'<p class="sub">Marginalpris i kr/kWh. {_esc(theirs)}s plan rækker '
+        f"{compare.get('horisont_timer', 0):.0f} timer og vises kun til "
+        "sammenligning - kilden vælges med <code>plan_source</code> i "
+        "add-on'ens indstillinger.</p></div>"
+    )
 
 
 

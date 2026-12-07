@@ -213,6 +213,47 @@ def _stamp(value: Any) -> float | None:
         return None
 
 
+def _iso(value: Any) -> float | None:
+    """Energy-pilots tidsstempel («2026-12-07T16:00:00+01:00») som epoch-sekunder."""
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    # Uden tidszone er tallet maskinens lokale tid og ikke anlæggets - så
+    # hellere intet tidspunkt end et der kan være en time forskudt.
+    return moment.timestamp() if moment.tzinfo is not None else None
+
+
+# Energy-pilots handling pr. time oversat til det ord Predbat ville have
+# skrevet for det samme, så resten af prisberegningen er den samme vej:
+#
+# * ``discharge`` - batteriet forsyner huset: Demand.
+# * ``charge_sun`` - solen lader batteriet og dækker huset; batteriet er
+#   ikke låst, så det er også Demand.
+# * ``charge_grid`` - der lades fra nettet: «chrg», som fylder batteriet.
+# * ``hold`` - afladning slået fra ved timens ladetilstand: «holdchrg», med
+#   den ladetilstand som grænse - se ``Plan.from_energy_pilot``.
+# * ``export`` - batteriet sælges ned til timens ladetilstand: «exp».
+#
+# En handling der ikke står her, går igennem som sit eget ord. Det kender
+# ``_STATES`` ikke, og så låses batteriet og planen siger det - samme
+# forsigtige vej som et ukendt Predbat-ord.
+_EP_ACTIONS = {
+    "discharge": "demand",
+    "charge_sun": "demand",
+    "charge_grid": "chrg",
+    "hold": "holdchrg",
+    "export": "exp",
+}
+
+# Ordene hvor timens ladetilstand er Predbats ladegrænse: et hold står på
+# den, og en ladning lader op til den. Alle andre timer har grænsen 0 -
+# intet hold.
+_EP_LIMIT_WORDS = frozenset({"holdchrg", "chrg"})
+
+
 Limits = tuple[tuple[float, float], ...]
 
 
@@ -671,6 +712,110 @@ class Plan:
             log.warning(
                 "ukendte Predbat-tilstande i planen: %s - batteriet låses "
                 "konservativt, og prisen kan derfor være for høj",
+                ", ".join(repr(u) for u in unknown),
+            )
+        return plan
+
+    @classmethod
+    def from_energy_pilot(
+        cls,
+        attributes: Any,
+        trip: float = BATTERY_ROUND_TRIP,
+        export_floor: float = EXPORT_FLOOR,
+        empty_percent: float = BATTERY_EMPTY_PERCENT,
+    ) -> Plan:
+        """Læs ``sensor.energipilot``'s ``plan`` - én række pr. time.
+
+        Rækkerne begynder ved midnat i dag. De timer der er gået, har kun
+        pris og sol; planen begynder ved den første række med en
+        ``action``, og den slutter ved den første række bagefter der ikke
+        har en - eller hvor timerne ikke længere følger hinanden.
+
+        Hver time bliver til to halvtimer med samme pris, så resten af
+        add-on'en kan regne som den gør med Predbat. Priserne er i kr, ikke
+        øre.
+
+        ``soc`` i en række er ladetilstanden *efter* timen; halvtimens
+        ``soc_percent`` er den ved halvtimens *begyndelse*. Første halvtime
+        får derfor timen før's tal, og anden halvtime midtpunktet. Den
+        første time har ingen time før, og så bruges dens eget tal: ved en
+        afladning er det det lave, og batteriet ser en anelse tommere ud end
+        det er - den forsigtige vej.
+
+        Energy-pilot har ingen ladegrænse-entitet. Trappen bygges af
+        rækkerne: et hold og en ladning har timens ladetilstand som grænse,
+        alt andet 0 - det samme Predbats ``best_charge_limit`` ville have
+        sagt.
+        """
+        rows: Any = attributes.get("plan") if isinstance(attributes, dict) else None
+        if not isinstance(rows, list):
+            rows = []
+
+        slots: list[Slot] = []
+        limits: list[tuple[float, float]] = []
+        starts_at: float | None = None
+        expected: float | None = None
+        previous: float | None = None
+        for row in rows:
+            if not isinstance(row, dict):
+                if starts_at is not None:
+                    break
+                continue
+            action = str(row.get("action") or "").strip().lower()
+            at = _iso(row.get("t"))
+            if not action or at is None:
+                # Før planen: en time der er gået. Efter: planens ende.
+                if starts_at is not None:
+                    break
+                continue
+            if expected is not None and abs(at - expected) > 60:
+                # Et hul i timerne ville forskyde alt efter det. Hellere en
+                # kortere plan end en der står forkert på uret.
+                break
+            if starts_at is None:
+                starts_at = at
+            expected = at + 2 * SLOT_MINUTES * 60
+
+            word = _EP_ACTIONS.get(action, action)
+            price = _number(row.get("price"))
+            sell = _number(row.get("sell"))
+            after = _number(row.get("soc"))
+            before = previous if previous is not None else after
+            middle = (
+                (before + after) / 2
+                if before is not None and after is not None
+                else after
+            )
+            target = after if word == "exp" else None
+            for soc in (before, middle):
+                slots.append(
+                    Slot(
+                        index=len(slots),
+                        state=word,
+                        import_price=price,
+                        export_price=sell,
+                        soc_percent=soc,
+                        target=target,
+                    )
+                )
+            limits.append(
+                (at, after if word in _EP_LIMIT_WORDS and after is not None else 0.0)
+            )
+            previous = after
+
+        plan = cls(
+            tuple(slots),
+            trip,
+            export_floor,
+            empty_percent,
+            starts_at=starts_at,
+            charge_limits=tuple(limits) or None,
+        )
+        unknown = sorted({s.state for s in plan.slots if not s.understood})
+        if unknown:
+            log.warning(
+                "ukendte Energy-pilot-handlinger i planen: %s - batteriet "
+                "låses konservativt, og prisen kan derfor være for høj",
                 ", ".join(repr(u) for u in unknown),
             )
         return plan
