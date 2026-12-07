@@ -1245,6 +1245,53 @@ class Plan:
             + f"{soc:.0f} % ved salget)",
         )
 
+    def _bought_back(self, slot: Slot) -> tuple[float, str] | None:
+        """Hvor batteriet fyldes igen, når planen løber tør først.
+
+        Den første række efter ``slot`` hvor Predbat lader fra nettet
+        (``chrg``), eller hvor batteriet er tomt. Senere end dér kan den
+        kilowatt-time vi bruger nu, ikke vente: den mangler i batteriet,
+        og Predbat lader den ind i den række - eller huset køber den direkte,
+        når batteriet er tomt. En billigere halvtime før rækken kan også
+        bære ladningen og tæller med.
+
+        Tallet er en importpris *før* tab, så kalderen kan dividere med
+        rundturen som for al anden ladning. En tom række uden ladning købes
+        direkte og ganges derfor med rundturen her: ingen kilowatt-time
+        lades ind og ud igen.
+
+        Den 7. december kl. 16 stod Predbats værdi på 0,77 - billigste import
+        0,70 kl. 04:30 plus tabet. Planen tømte batteriet til 6 % kl. 21:30
+        og ladede derfra til 2,47 og 2,34 for at holde gulvet. Varmepumpen
+        kørte på 0,77-strøm, der blev købt tilbage til 2,47.
+
+        Udløseren er Predbats eget valg - en ladning, eller 5 % hvor
+        inverteren ikke kan levere mere - og ikke et hold-gulv med
+        tolerance. Det var hold-gulvet der vippede den 29. november (se
+        ``_battery_value``), og det er bevidst holdt ude her.
+        """
+        start = slot.index + 1
+        for index in range(start, len(self.slots)):
+            hit = self.slots[index]
+            if hit.refills or self._at_bottom(hit):
+                break
+        else:
+            return None
+        minutes = hit.minutes_ahead - slot.minutes_ahead
+        candidates = [s.import_price for s in self.slots[start:index] if s.import_price is not None]
+        if hit.import_price is not None:
+            candidates.append(
+                hit.import_price if hit.refills else hit.import_price * self.round_trip
+            )
+        if not candidates:
+            return None
+        at = f" til {hit.import_price:.2f}" if hit.import_price is not None else ""
+        if hit.refills:
+            why = f"batteriet lades fra nettet om {minutes} min{at}"
+        else:
+            why = f"batteriet er tomt om {minutes} min og købes{at}"
+        return min(candidates), why
+
     def _battery_value(self, slot: Slot) -> Price:
         """Batteriets værdi når der ikke ligger et salg forude.
 
@@ -1271,22 +1318,40 @@ class Plan:
         mindre, og negative timepriser forekommer. Uden Predbats tal er det
         vores egen genanskaffelse - samme tanke med vores rundtur.
 
+        Løber planen tør før den billige ladning, er det dér batteriet fyldes
+        igen - se ``_bought_back``. Det lægges til på samme måde som
+        fremføringen: forskellen til den billigste import, ganget op med
+        tabet. Rammer påfyldningen selv den billigste import, er tillægget
+        nul, og så står Predbats tal uændret.
+
         Aldrig dyrere end at købe den samme kilowatt-time fra nettet i den
         samme halvtime.
         """
+        here = self._cheapest_ahead[slot.index] if 0 <= slot.index < len(self) else None
+        back = self._bought_back(slot)
         if self.battery_value is not None:
-            here = self._cheapest_ahead[slot.index] if 0 <= slot.index < len(self) else None
             first = self.cheapest_import
             value = self.battery_value
             detail = f"Predbats batteriværdi {self.battery_value:.2f}"
             if here is not None and first is not None and here != first:
                 value = self.battery_value + (here - first) / self.round_trip
                 detail += f", ført frem med billigste import ({first:.2f} → {here:.2f})"
+            if back is not None and first is not None:
+                refill, why = back
+                bought = self.battery_value + (refill - first) / self.round_trip
+                if bought > value:
+                    value = bought
+                    detail = f"Predbats batteriværdi {self.battery_value:.2f}, men {why}"
             # Intet eksportgulv her: Predbat har sit eget, og tallet er
             # Predbats.
         else:
             value = self.replacement_cost(slot.index)
             detail = f"genanskaffelse: billigste import forude / {self.round_trip:.3f}"
+            if back is not None:
+                refill, why = back
+                if refill / self.round_trip > value:
+                    value = refill / self.round_trip
+                    detail = f"genanskaffelse: {why}"
         if slot.import_price is not None and slot.import_price < value:
             what = "Predbats batteriværdi" if self.battery_value is not None else "genanskaffelsen"
             return Price(
