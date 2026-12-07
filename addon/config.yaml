@@ -41,6 +41,7 @@ options:
   entity_predbat_battery_value: predbat.soc_kw_best
   plan_source: predbat
   entity_energy_pilot: sensor.energipilot
+  entity_battery_soc: sensor.hostname_scb_5313dd_battery_soc
   battery_empty_percent: 5
   plan_max_age_minutes: 60
   entity_battery_power: sensor.hostname_scb_5313dd_battery_power
@@ -143,6 +144,7 @@ schema:
   entity_predbat_battery_value: str?
   plan_source: list(predbat|energy_pilot)
   entity_energy_pilot: str?
+  entity_battery_soc: str?
   battery_empty_percent: float(0,100)?
   plan_max_age_minutes: float(5,1440)
   entity_battery_power: str?

@@ -111,6 +111,10 @@ _DEFAULTS: dict[str, object] = {
     # Energy-pilots egen sensor. Planen står i attributten ``plan``, én
     # række pr. time. Tom betyder at Energy-pilot ikke læses.
     "entity_energy_pilot": "sensor.energipilot",
+    # Batteriets målte ladetilstand i procent. Energy-pilots rækker kender
+    # kun ladetilstanden *efter* hver time, så halvtimen vi står i, får den
+    # her - se ``Plan.from_energy_pilot``. Predbats plan bruger den ikke.
+    "entity_battery_soc": "sensor.hostname_scb_5313dd_battery_soc",
     # Hvornår batteriet er tomt. Det er anlæggets eget nulpunkt og ikke
     # Predbats reserve: reserven på 12-15 % er energi der er gemt til
     # uplanlagt forbrug, og en varmepumpe der starter, er uplanlagt forbrug.
@@ -404,6 +408,7 @@ class Options:
     entity_predbat_battery_value: str
     plan_source: str
     entity_energy_pilot: str
+    entity_battery_soc: str
     battery_empty_percent: float
     plan_max_age_minutes: float
     entity_battery_power: str

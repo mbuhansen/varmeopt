@@ -143,11 +143,13 @@ class PlanTableTest(unittest.TestCase):
         values.update(over)
         return Projection(**values)
 
-    def test_the_plan_shows_predbats_state_and_the_charge_level(self):
+    def test_the_plan_shows_the_plans_state_and_the_charge_level(self):
+        # Kolonnen hed «Predbat» indtil 0.109.0; planen kan nu også komme
+        # fra Energy-pilot, og ordet i den er stadig planens eget.
         html = self.html([self.row()])
 
         self.assertIn("<th>SOC</th>", html)
-        self.assertIn("<th>Predbat</th>", html)
+        self.assertIn("<th>Plan</th>", html)
         self.assertIn("holdchrg", html)
         self.assertIn("16 %", html)
 

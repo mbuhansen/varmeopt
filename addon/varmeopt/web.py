@@ -448,7 +448,7 @@ class WebUI:
             return _page(
                 "Plan",
                 "plan",
-                f"{heading}<p class='sub'>Ingen plan fra Predbat endnu. "
+                f"{heading}<p class='sub'>Ingen plan endnu. "
                 "Kildevalget står stadig — det kræver ingen plan.</p>"
                 + self._rules(status, decision)
                 + (_price_section(status) if status.get("price_now") else ""),
@@ -538,7 +538,7 @@ class WebUI:
 
         head = (
             "<thead><tr><th>Tid</th><th>Marginal</th><th>Import</th>"
-            "<th>Eksport</th><th>SOC</th><th>Predbat</th><th>Varme</th>"
+            "<th>Eksport</th><th>SOC</th><th>Plan</th><th>Varme</th>"
             "<th>Ude</th><th>Kilde</th><th>Hvorfor</th></tr></thead>"
         )
         summary = _decision_banner(decision, status.get("command"))
@@ -552,7 +552,7 @@ class WebUI:
             f"{self._rules(status, decision)}"
             f'<div class="scroll"><table class="plan">{head}'
             f"<tbody>{''.join(cells)}</tbody></table></div>"
-            '<p class="legend">Alle priser i kr/kWh. <b>Marginal</b> er hvad en ekstra kilowatt-time reelt koster i den time — den er hverken import eller eksport, men den af dem der gælder, og «hvorfor» siger hvilken. <b>SOC</b> og <b>Predbat</b> er planens egne: ladetilstanden og hvad Predbat har tænkt sig, så det kan ses hvorfor strømmen kommer hvor den kommer fra — «holdchrg» er afladning slået fra, og så køber huset fra nettet. <b>Ude</b> er den temperatur COP er regnet på: målt i nu-rækken, ellers vejrudsigten korrigeret til BT1. Jo koldere, jo lavere COP og jo dyrere varme ved samme strømpris, så en billig time kan godt gå til pillefyret, hvis den er kold nok. Bjælken viser marginalen i forhold til den dyreste time i vinduet. «Hertil» markerer den time planlæggeren regner imod, og «lad op» de halvtimer opladningen ventes at ligge i — en hensigt der regnes forfra hvert minut, ikke et skema.</p>'
+            '<p class="legend">Alle priser i kr/kWh. <b>Marginal</b> er hvad en ekstra kilowatt-time reelt koster i den time — den er hverken import eller eksport, men den af dem der gælder, og «hvorfor» siger hvilken. <b>SOC</b> og <b>Plan</b> er planens egne: ladetilstanden og hvad Predbat har tænkt sig, så det kan ses hvorfor strømmen kommer hvor den kommer fra — «holdchrg» er afladning slået fra, og så køber huset fra nettet. <b>Ude</b> er den temperatur COP er regnet på: målt i nu-rækken, ellers vejrudsigten korrigeret til BT1. Jo koldere, jo lavere COP og jo dyrere varme ved samme strømpris, så en billig time kan godt gå til pillefyret, hvis den er kold nok. Bjælken viser marginalen i forhold til den dyreste time i vinduet. «Hertil» markerer den time planlæggeren regner imod, og «lad op» de halvtimer opladningen ventes at ligge i — en hensigt der regnes forfra hvert minut, ikke et skema.</p>'
         )
         return _page("Plan", "plan", body)
 

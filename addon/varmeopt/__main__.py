@@ -1766,6 +1766,9 @@ class Varmeopt:
             # genopladning regnes over alle rækker, og afkortet giver den
             # andre priser end beslutningen blev truffet på.
             "plan": plan.to_replay() if plan is not None else None,
+            # Hvilken kilde planen kom fra - genafspilningen og selvkontrollen
+            # skal kunne skille Predbat-linjer fra Energy-pilot-linjer.
+            "plan_kilde": prices.get("plan_source"),
             "net": dataclasses.asdict(prices["grid"]) if prices.get("grid") is not None else None,
             # Det simulatoren af lageret skal have med fra start: pladsen
             # til begge ladetemperaturer, toppen til solvarmen, og den
@@ -2031,9 +2034,15 @@ class Varmeopt:
         primary = self.options.plan_source
         other = "predbat" if primary == "energy_pilot" else "energy_pilot"
         read = await self._read_plan(ha, primary)
-        compare = await self._read_plan(ha, other, quiet=True)
         if read is None:
             return {}
+        # Den anden kilde afgør intet, så den må heller ikke kunne vælte den
+        # rigtige pris. Én linje i loggen, og cyklussen kører videre.
+        try:
+            compare = await self._read_plan(ha, other, quiet=True)
+        except Exception as exc:  # noqa: BLE001 - kun til visning
+            log.debug("sammenligningen med %s fejlede: %s", other, exc)
+            compare = None
         plan, stamp = read
 
         # Rækker planen længere end vi kigger, ser vi ikke enden på det
@@ -2087,12 +2096,16 @@ class Varmeopt:
             # det er den takt en blok skal lægges i - se ``ChargePlan.update``.
             "plan_stamp": stamp,
             "plan_source": primary,
-            "plan_compare": self._plan_compare(
+            "plan_compare": self._compare_safely(
                 other, compare, plan, grid, grid_for(other)
             ),
             "price_now": now,
             "grid": grid,
-            "predbat_status": status.state if status is not None else None,
+            # Kun når Predbat er kilden. Ellers er det status for en plan der
+            # ikke bruges, og den ville stå på elpris-sensoren som om den var.
+            "predbat_status": (
+                status.state if status is not None and primary == "predbat" else None
+            ),
             "heat_price": self.planner.heat_price(
                 now.kr_per_kwh, lookup.cop if lookup is not None else None
             ),
@@ -2142,11 +2155,24 @@ class Varmeopt:
         if source == "energy_pilot":
             # Rundturen læses stadig af Predbats tal: de beskriver det samme
             # fysiske batteri, og uden dem bruges add-on'ens egne.
-            plan = Plan.from_energy_pilot(
-                state.attributes,
-                trip=trip,
-                empty_percent=self.options.battery_empty_percent,
-            ).aligned(slot_start(time.time()))
+            soc_now = (
+                await self._number(ha, self.options.entity_battery_soc)
+                if self.options.entity_battery_soc
+                else None
+            )
+            if soc_now is not None and not 0 <= soc_now <= 100:
+                soc_now = None
+            plan = (
+                Plan.from_energy_pilot(
+                    state.attributes,
+                    trip=trip,
+                    empty_percent=self.options.battery_empty_percent,
+                    soc_now=soc_now,
+                    warn=not quiet,
+                )
+                .aligned(slot_start(time.time()))
+                .with_soc_now(soc_now)
+            )
             # Energy-pilot har ingen pendant til Predbats batteriværdi;
             # uden den regnes genanskaffelsen af planen selv.
         else:
@@ -2156,13 +2182,25 @@ class Varmeopt:
                 empty_percent=self.options.battery_empty_percent,
                 charge_limits=await self._limits(ha, self.options.entity_predbat_charge_limit),
                 export_limits=await self._limits(ha, self.options.entity_predbat_export_limit),
+                warn=not quiet,
             ).aligned(slot_start(time.time()))
             plan = plan.with_battery_value(await self._battery_value(ha, plan))
         if not len(plan):
             if not quiet:
                 log.warning("kunne ikke læse %s plan fra %s", name, entity_id)
             return None
-        return plan, state.last_updated or state.last_changed
+        stamp = state.last_updated or state.last_changed
+        if source == "energy_pilot":
+            stamp = _five_minutes(stamp)
+        return plan, stamp
+
+    def _compare_safely(self, *args: Any) -> dict[str, Any] | None:
+        """``_plan_compare``, men en fejl i den vælter ikke cyklussen."""
+        try:
+            return self._plan_compare(*args)
+        except Exception as exc:  # noqa: BLE001 - kun til visning
+            log.debug("sammenligningen fejlede: %s", exc)
+            return None
 
     @staticmethod
     def _plan_compare(
@@ -3415,6 +3453,27 @@ def _mode(
 def _running(cop: float | None) -> bool:
     """Kører pumpen, efter COP-følerens seneste måling?"""
     return cop is not None and math.isfinite(cop) and cop > 0
+
+
+def _five_minutes(stamp: str | None) -> str | None:
+    """Energy-pilots tidsstempel rundet ned til fem minutter.
+
+    Bekræftelserne tæller forskellige planer, og to Predbat-planer ligger
+    cirka fem minutter fra hinanden. Energy-pilot skriver sin sensor hver
+    gang noget ændrer sig - målt den 7. december hvert halvandet til andet
+    minut - så «to planer» ville være to-fire minutter, og den dæmpning der
+    blev lagt ind efter den 23. september, ville være halveret. Rundet ned
+    tæller én omregning pr. fem minutter, som hos Predbat.
+    """
+    if not isinstance(stamp, str):
+        return stamp
+    try:
+        when = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return stamp
+    return when.replace(
+        minute=when.minute - when.minute % 5, second=0, microsecond=0
+    ).isoformat()
 
 
 def _round(value: float | None, digits: int) -> float | None:

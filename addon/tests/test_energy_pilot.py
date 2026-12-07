@@ -109,17 +109,34 @@ class FromEnergyPilotTest(unittest.TestCase):
         # Den første time har ingen time før: dens eget tal.
         self.assertEqual(slots[0].soc_percent, 5.0)
 
-    def test_hold_and_charge_carry_their_soc_as_the_charge_limit(self):
+    def test_only_a_charge_carries_its_soc_as_the_charge_limit(self):
         plan = Plan.from_energy_pilot({"plan": NIGHT})
 
         limits = dict(plan.charge_limits)
-        self.assertEqual(limits[epoch(8, 6)], 100.0)
         self.assertEqual(limits[epoch(8, 2)], 29.0)
+        # Holdet er ikke et gulv - se ``_EP_LIMIT_WORDS``.
+        self.assertEqual(limits[epoch(8, 6)], 0.0)
         self.assertEqual(limits[epoch(8, 7)], 0.0)
-        # Holdet kl. 06 er et gulv på 100 %: energien i batteriet er gemt.
-        self.assertEqual(plan._floor(plan.slots[10]), 100.0)
-        # Afladningen kl. 07 har intet gulv over nulpunktet.
-        self.assertEqual(plan._floor(plan.slots[12]), plan.empty_percent)
+        self.assertEqual(plan._floor(plan.slots[10]), plan.empty_percent)
+
+    def test_energy_goes_through_a_hold_to_the_sale_after_it(self):
+        # Morgendagens plan fra den 7. december: afladning til 91,4 %,
+        # hold på 91,4 % mens solen sælges, salg om aftenen. En kWh brugt
+        # kl. 08 flytter holdet ned og mangler i salget - prisen er salget.
+        # Som gulv gav holdet 1,08 «genanskaffelse» her.
+        rows = [
+            row(8, 3.07, "discharge", 92.4, 1.897, day=8),
+            row(9, 3.371, "discharge", 91.4, 2.138, day=8),
+            row(10, 3.447, "hold", 91.4, 2.199, day=8),
+            row(11, 3.405, "hold", 91.4, 2.165, day=8),
+            row(12, 3.66, "discharge", 82.6, 2.4, day=8),
+            row(13, 4.68, "export", 56.6, 2.493, day=8),
+            row(14, 3.0, "charge_grid", 100.0, 1.0, day=8),
+        ]
+        plan = Plan.from_energy_pilot({"plan": rows}, trip=0.9, soc_now=93.0)
+
+        now = plan.marginal(0)
+        self.assertEqual(now.reason, "eksport", now.detail)
 
     def test_an_export_sells_down_to_the_soc_after_the_hour(self):
         plan = Plan.from_energy_pilot({"plan": EXPORTING})
@@ -128,6 +145,44 @@ class FromEnergyPilotTest(unittest.TestCase):
         self.assertEqual(plan.slots[2].soc_percent, 82.6)
         self.assertTrue(plan.sells(plan.slots[2]))
         self.assertIsNone(plan.slots[0].target)
+
+    def test_an_export_in_the_hour_we_stand_in_is_a_sale(self):
+        # Første række har ingen time før. Med timens eget tal som start
+        # stod halvtimen på sit eget mål og solgte ikke - prisen blev
+        # batteriets i stedet for salgets (gennemgangen den 7. december).
+        rows = [
+            row(17, 4.68, "export", 56.6, 2.493, day=8),
+            row(18, 4.0, "discharge", 50.0, 2.0, day=8),
+        ]
+        plan = Plan.from_energy_pilot({"plan": rows}, soc_now=82.6)
+
+        self.assertTrue(plan.sells(plan.slots[0]))
+        self.assertTrue(plan.sells(plan.slots[1]))
+        self.assertAlmostEqual(plan.marginal(0).kr_per_kwh, 2.493, places=3)
+
+    def test_the_last_hour_before_the_bottom_is_the_battery(self):
+        # Timen aflader fra 9,7 til 5 %. Med 5 % som start blev halvtimen
+        # tom og prissat som nettet, mens batteriet leverede hele timen.
+        rows = [
+            row(20, 3.506, "discharge", 5.0, 1.554),
+            row(21, 2.465, "hold", 5.0, 1.413),
+        ]
+        plan = Plan.from_energy_pilot({"plan": rows}, soc_now=9.7)
+
+        self.assertEqual(plan.slots[0].soc_percent, 9.7)
+        self.assertEqual(plan.marginal(0).source, BATTERY)
+
+    def test_the_measured_soc_is_the_half_hour_we_stand_in(self):
+        rows = [row(16, 3.957, "discharge", 21.4, 2.607), row(17, 4.229, "discharge", 17.8, 2.133)]
+        plan = (
+            Plan.from_energy_pilot({"plan": rows}, soc_now=24.0)
+            .aligned(epoch(7, 16, 30))
+            .with_soc_now(23.1)
+        )
+
+        self.assertEqual(plan.slots[0].soc_percent, 23.1)
+        # Resten er planens egne tal.
+        self.assertEqual(plan.slots[1].soc_percent, 21.4)
 
     def test_an_unknown_action_locks_and_is_said(self):
         with self.assertLogs("varmeopt.prices", level="WARNING") as logs:
@@ -204,7 +259,7 @@ class ReadPricesTest(unittest.TestCase):
                 "hold",
                 {"plan": live_rows(hour)},
                 stamp,
-                "ep-" + stamp,
+                stamp,
             ),
         }
 
@@ -228,8 +283,9 @@ class ReadPricesTest(unittest.TestCase):
 
         self.assertEqual(prices["plan_source"], "energy_pilot")
         self.assertAlmostEqual(prices["price_now"].kr_per_kwh, 1.5, places=3)
-        # Blokkene bekræftes i Energy-pilots takt: sensorens eget stempel.
-        self.assertTrue(prices["plan_stamp"].startswith("ep-"))
+        # Blokkene bekræftes i Energy-pilots takt, rundet til fem minutter.
+        self.assertTrue(prices["plan_stamp"].endswith(":00+00:00"))
+        self.assertEqual(int(prices["plan_stamp"][14:16]) % 5, 0)
         self.assertEqual(prices["plan_compare"]["kilde"], "predbat")
 
     def test_without_energy_pilot_there_is_nothing_to_compare(self):
@@ -237,6 +293,43 @@ class ReadPricesTest(unittest.TestCase):
 
         self.assertIsNone(prices["plan_compare"])
         self.assertAlmostEqual(prices["price_now"].kr_per_kwh, 4.0, places=3)
+
+    def test_energy_pilots_stamp_moves_once_in_five_minutes(self):
+        # Energy-pilot skriver sin sensor hvert halvandet minut. To
+        # skrivninger i samme fem minutter er én plan for bekræftelserne.
+        from varmeopt.__main__ import _five_minutes
+
+        self.assertEqual(
+            _five_minutes("2026-12-07T16:05:26.1+00:00"),
+            _five_minutes("2026-12-07T16:08:47.9+00:00"),
+        )
+        self.assertNotEqual(
+            _five_minutes("2026-12-07T16:08:47+00:00"),
+            _five_minutes("2026-12-07T16:10:02+00:00"),
+        )
+        self.assertIsNone(_five_minutes(None))
+
+    def test_predbats_status_is_only_shown_when_predbat_is_the_plan(self):
+        self.states["predbat.status"] = State("predbat.status", "Demand", {}, None)
+
+        self.assertEqual(self.read()["predbat_status"], "Demand")
+        self.assertIsNone(self.read(plan_source="energy_pilot")["predbat_status"])
+
+    def test_a_failing_comparison_does_not_take_the_price_with_it(self):
+        from unittest import mock
+
+        with mock.patch.object(Plan, "from_energy_pilot", side_effect=ValueError("prøve")):
+            prices = self.read()
+
+        self.assertIsNone(prices["plan_compare"])
+        self.assertAlmostEqual(prices["price_now"].kr_per_kwh, 4.0, places=3)
+
+    def test_an_old_energy_pilot_sensor_is_no_plan(self):
+        old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+        ep = self.states["sensor.energipilot"]
+        self.states["sensor.energipilot"] = State(ep.entity_id, ep.state, ep.attributes, old, old)
+
+        self.assertEqual(self.read(plan_source="energy_pilot"), {})
 
     def test_a_missing_energy_pilot_plan_means_no_price(self):
         # Valgt som kilde, men ikke til at læse: ingen pris, og vagten

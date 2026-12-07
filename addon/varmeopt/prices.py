@@ -248,10 +248,18 @@ _EP_ACTIONS = {
     "export": "exp",
 }
 
-# Ordene hvor timens ladetilstand er Predbats ladegrænse: et hold står på
-# den, og en ladning lader op til den. Alle andre timer har grænsen 0 -
-# intet hold.
-_EP_LIMIT_WORDS = frozenset({"holdchrg", "chrg"})
+# Ordene hvor timens ladetilstand er Predbats ladegrænse: en ladning lader
+# op til den. Alle andre timer har grænsen 0 - intet hold-gulv.
+#
+# Holdet er med vilje *ikke* her. Predbats «holdchrg» har en fast grænse:
+# bruges der mere før, købes der fra nettet ved grænsen. Energy-pilots
+# «hold» er det trin hvor niveauet står stille (``engine.py``: ``k == j``),
+# og planen regnes forfra med den målte ladetilstand. En kilowatt-time
+# brugt før holdet, flytter hele holdet ned og mangler ved det næste salg -
+# så holdet er ikke en bund, energien går igennem det. Som gulv skar det
+# morgendagens salg kl. 17 væk, og kl. 08 blev 1,08 «genanskaffelse» i
+# stedet for salget (gennemgangen den 7. december).
+_EP_LIMIT_WORDS = frozenset({"chrg"})
 
 
 Limits = tuple[tuple[float, float], ...]
@@ -580,6 +588,25 @@ class Plan:
             battery_value=value,
         )
 
+    def with_soc_now(self, soc: float | None) -> Plan:
+        """Den samme plan med den målte ladetilstand i halvtime 0.
+
+        Kun til Energy-pilot: dens rækker kender ladetilstanden efter hver
+        time, ikke nu. Predbats række 0 bærer sin egen, og den røres ikke.
+        """
+        if soc is None or not self.slots:
+            return self
+        return Plan(
+            (replace(self.slots[0], soc_percent=soc),) + self.slots[1:],
+            self.round_trip,
+            self.export_floor,
+            self.empty_percent,
+            starts_at=self.starts_at,
+            charge_limits=self.charge_limits,
+            export_limits=self.export_limits,
+            battery_value=self.battery_value,
+        )
+
     def __len__(self) -> int:
         return len(self.slots)
 
@@ -668,6 +695,7 @@ class Plan:
         charge_limits: Limits | None = None,
         export_limits: Limits | None = None,
         battery_value: float | None = None,
+        warn: bool = True,
     ) -> Plan:
         """Læs ``predbat.plan_html``'s ``raw.rows``.
 
@@ -707,7 +735,7 @@ class Plan:
             battery_value=battery_value,
         )
         unknown = sorted({s.state for s in plan.slots if not s.understood})
-        if unknown:
+        if unknown and warn:
             # Sig det én gang pr. plan, ikke én gang pr. halvtime.
             log.warning(
                 "ukendte Predbat-tilstande i planen: %s - batteriet låses "
@@ -723,6 +751,8 @@ class Plan:
         trip: float = BATTERY_ROUND_TRIP,
         export_floor: float = EXPORT_FLOOR,
         empty_percent: float = BATTERY_EMPTY_PERCENT,
+        soc_now: float | None = None,
+        warn: bool = True,
     ) -> Plan:
         """Læs ``sensor.energipilot``'s ``plan`` - én række pr. time.
 
@@ -738,14 +768,18 @@ class Plan:
         ``soc`` i en række er ladetilstanden *efter* timen; halvtimens
         ``soc_percent`` er den ved halvtimens *begyndelse*. Første halvtime
         får derfor timen før's tal, og anden halvtime midtpunktet. Den
-        første time har ingen time før, og så bruges dens eget tal: ved en
-        afladning er det det lave, og batteriet ser en anelse tommere ud end
-        det er - den forsigtige vej.
+        første time har ingen time før, og så bruges ``soc_now`` - den målte
+        ladetilstand. Timens eget tal er ikke et svar: det er *efter* timen,
+        og en eksporttime der sælger ned til netop det tal, ville ikke se ud
+        som et salg, og den sidste afladningstime før bunden ville stå på
+        bunden og blive prissat som nettet (gennemgangen den 7. december).
+        Kun uden måling falder vi tilbage på det.
 
         Energy-pilot har ingen ladegrænse-entitet. Trappen bygges af
-        rækkerne: et hold og en ladning har timens ladetilstand som grænse,
-        alt andet 0 - det samme Predbats ``best_charge_limit`` ville have
-        sagt.
+        rækkerne - se ``_EP_LIMIT_WORDS``.
+
+        ``warn`` er fra når planen kun vises: en kilde der ikke bruges, skal
+        ikke fylde loggen hvert minut.
         """
         rows: Any = attributes.get("plan") if isinstance(attributes, dict) else None
         if not isinstance(rows, list):
@@ -755,6 +789,7 @@ class Plan:
         limits: list[tuple[float, float]] = []
         starts_at: float | None = None
         expected: float | None = None
+        last_t: Any = None
         previous: float | None = None
         for row in rows:
             if not isinstance(row, dict):
@@ -770,17 +805,32 @@ class Plan:
                 continue
             if expected is not None and abs(at - expected) > 60:
                 # Et hul i timerne ville forskyde alt efter det. Hellere en
-                # kortere plan end en der står forkert på uret.
+                # kortere plan end en der står forkert på uret - men sagt
+                # højt, for skifter Energy-pilot til kvarterer, ville planen
+                # ellers stille blive én time lang.
+                if warn:
+                    log.warning(
+                        "Energy-pilots plan springer fra %s til %s - planen "
+                        "afkortes dér",
+                        last_t,
+                        row.get("t"),
+                    )
                 break
             if starts_at is None:
                 starts_at = at
             expected = at + 2 * SLOT_MINUTES * 60
+            last_t = row.get("t")
 
             word = _EP_ACTIONS.get(action, action)
             price = _number(row.get("price"))
             sell = _number(row.get("sell"))
             after = _number(row.get("soc"))
-            before = previous if previous is not None else after
+            if previous is not None:
+                before = previous
+            elif soc_now is not None:
+                before = soc_now
+            else:
+                before = after
             middle = (
                 (before + after) / 2
                 if before is not None and after is not None
@@ -812,7 +862,7 @@ class Plan:
             charge_limits=tuple(limits) or None,
         )
         unknown = sorted({s.state for s in plan.slots if not s.understood})
-        if unknown:
+        if unknown and warn:
             log.warning(
                 "ukendte Energy-pilot-handlinger i planen: %s - batteriet "
                 "låses konservativt, og prisen kan derfor være for høj",
