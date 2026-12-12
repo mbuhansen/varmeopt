@@ -11,6 +11,7 @@ Alpine-container skal ikke slæbe rundt på den afhængighed.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import html
 import json
@@ -274,6 +275,7 @@ class WebUI:
         app.router.add_get("/vp-backtest", self.vp_backtest)
         app.router.add_get("/system", self.system)
         app.router.add_get("/debug.json", self.debug)
+        app.router.add_get("/logbook.jsonl", self.logbook_file)
         app.router.add_post("/system", self.system)
         app.router.add_get("/standby", self.standby)
         app.router.add_post("/standby", self.standby)
@@ -814,6 +816,38 @@ class WebUI:
             },
         )
 
+    async def logbook_file(self, _request: web.Request) -> web.Response:
+        """Hele logbogen fra ``/data``, som den ligger - til efterprøvning.
+
+        Debug-filen har kun det sidste døgn og uden plan, udsigt og
+        VP-prognose. Resten lå i add-on'ens ``/data``, som hverken Samba
+        eller SSH når uden omveje. Filen læses i en tråd, for den er nogle
+        megabyte. En halvt skrevet sidste linje kommer med som den er;
+        ``read_rows`` springer den over.
+        """
+        book = self._logbook() if self._logbook is not None else None
+        path = getattr(book, "path", None)
+        if path is None:
+            return web.Response(status=404, text="logbogen føres ikke", charset="utf-8")
+        try:
+            data = await asyncio.to_thread(path.read_bytes)
+        except FileNotFoundError:
+            return web.Response(status=404, text="logbogen er tom endnu", charset="utf-8")
+        except OSError as exc:
+            log.warning("logbogen kunne ikke hentes: %s", exc)
+            return web.Response(
+                status=500, text=f"logbogen kunne ikke læses: {exc}", charset="utf-8"
+            )
+        stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M")
+        return web.Response(
+            body=data,
+            content_type="application/x-ndjson",
+            charset="utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="varmeopt-logbog-{stamp}.jsonl"'
+            },
+        )
+
     async def standby(self, request: web.Request) -> web.Response:
         """Ståtabsmålingen: forklaring, knap og de målinger der er taget."""
         note = ""
@@ -950,6 +984,9 @@ class WebUI:
             '<button type="submit">Hent nyeste og genstart</button></form>'
             '<form method="get" action="./debug.json">'
             '<button class="plain" type="submit">Hent fejlsøgningsfil</button>'
+            '</form>'
+            '<form method="get" action="./logbook.jsonl">'
+            '<button class="plain" type="submit">Hent logbogen</button>'
             '</form>'
             "</div>"
             '<p class="legend">Henter kun Python-koden. Nye indstillinger, nye '

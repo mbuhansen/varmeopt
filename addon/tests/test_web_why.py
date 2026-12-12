@@ -868,3 +868,67 @@ class BannerClockTest(unittest.TestCase):
 
         self.assertTrue(_when(120).startswith("kl. "))
         self.assertIn("kr at hente mod kl. ", _decision_banner(d))
+
+
+class LogbookDownloadTest(unittest.TestCase):
+    """Hele logbogen kan hentes fra System-fanen - debug-filen har kun et døgn."""
+
+    def ui(self, book):
+        from varmeopt.web import WebUI
+
+        return WebUI(lambda: {}, lambda: None, logbook=lambda: book)
+
+    def fetch(self, book):
+        import asyncio
+
+        return asyncio.run(self.ui(book).logbook_file(None))
+
+    def test_the_whole_file_comes_back_as_an_attachment(self):
+        import tempfile
+        from pathlib import Path
+
+        from varmeopt.logbook import Logbook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "logbook.jsonl"
+            # Med planen og æøå - debug-filen skærer «frem» fra, det må den her ikke.
+            text = (
+                '{"t": 1, "så": {"frem": {"behov_kw": [1.0]}, "kilde": "varmepumpe"}}\n'
+                '{"t": 2, "så": {}, "skete": {"kilde_min": {"pillefyr": 30.0}}}\n'
+            )
+            path.write_bytes(text.encode("utf-8"))
+
+            response = self.fetch(Logbook(path))
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.body, text.encode("utf-8"))
+        self.assertIn("attachment", response.headers["Content-Disposition"])
+        self.assertIn("varmeopt-logbog-", response.headers["Content-Disposition"])
+
+    def test_no_file_yet_is_a_404_not_a_500(self):
+        import tempfile
+        from pathlib import Path
+
+        from varmeopt.logbook import Logbook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            response = self.fetch(Logbook(Path(tmp) / "logbook.jsonl"))
+
+        self.assertEqual(response.status, 404)
+
+    def test_without_a_path_it_is_a_404(self):
+        from varmeopt.logbook import Logbook
+
+        self.assertEqual(self.fetch(Logbook(None)).status, 404)
+        self.assertEqual(self.fetch(None).status, 404)
+
+    def test_the_system_page_has_the_button(self):
+        import asyncio
+
+        from types import SimpleNamespace
+
+        request = SimpleNamespace(method="GET", query={})
+        html = asyncio.run(self.ui(None).system(request)).text
+
+        self.assertIn('action="./logbook.jsonl"', html)
+        self.assertIn("Hent logbogen", html)

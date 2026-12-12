@@ -164,6 +164,11 @@ Hvad der virker nu:
   Status står i Selvkontrol-boksen på forsiden og i `debug.json` under
   `selvtræning`. Faktoren kan slås fra med `demand_correction_enabled`.
 
+  `debug.json` har kun logbogens sidste døgn, og uden plan, udsigt og
+  VP-prognose. Hele logbogen (21 dage, nogle megabyte) hentes med knappen
+  **Hent logbogen** på System-fanen, `/logbook.jsonl`. Den ligger i
+  add-on'ens `/data`, som Samba ikke når.
+
   En natlig justering af knapperne (genafspilning mod en simulator af
   lageret) blev bygget og gennemgået to gange, og parkeret på branchen
   `simulator-parkeret`: gevinsten var få kroner om måneden, og simulatoren var
