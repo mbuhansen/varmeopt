@@ -483,6 +483,44 @@ class PelletOnDemandTest(unittest.TestCase):
         self.assertAlmostEqual(forecast.slots[1][2], STANDBY_KW * 0.5, places=9)
         self.assertGreater(forecast.slots[2][2], STANDBY_KW * 0.5)
 
+    def shared(self, share, **over):
+        """Samme varmepumpe-andel i hele horisonten."""
+        shares = {T0 + i * SLOT_SECONDS: share for i in range(1, HORIZON_SLOTS)}
+        return self.ledger([], shares=shares, **over)
+
+    def test_the_share_crossing_one_half_moves_the_day_a_little(self):
+        # Den 13. december: andelen gled over 0,5, og så tog pillefyrsgrenen
+        # hele halvtimen og fyldte tank A - døgnsummen sprang 11 <-> 26 kWh
+        # fra halvtime til halvtime, uden at fyret brændte én gang.
+        above = self.shared(0.51, stored_kwh=18.0, credit_kwh=8.0)
+        below = self.shared(0.49, stored_kwh=18.0, credit_kwh=8.0)
+
+        day = above.kwh_within(24)
+        self.assertLess(abs(day - below.kwh_within(24)), 0.1 * day)
+
+    def test_inside_the_band_the_day_is_the_shares_blend_of_the_two_sources(self):
+        # Andelen vægter de to forløb: varmepumpe hele vejen, med lageret, og
+        # pillefyr hele vejen, hvor pumpen kun står på standby.
+        store = dict(stored_kwh=18.0, credit_kwh=8.0)
+        heat_pump = self.shared(1.0, **store).kwh_within(24)
+        pellet = self.shared(0.0, **store).kwh_within(24)
+
+        for share in (0.2, 0.49, 0.51, 0.8):
+            blend = self.shared(share, **store).kwh_within(24)
+            self.assertAlmostEqual(blend, share * heat_pump + (1 - share) * pellet, places=6)
+
+    def test_the_edge_at_share_zero_moves_the_day_by_at_most_one_burn(self):
+        # Springet er flyttet ud til andel 0: på ren pillefyr brænder fyret og
+        # fylder lageret, med den mindste andel gør det ikke. Det må højst
+        # koste det én brænding lægger i lageret ÷ COP - 25 / 4 kWh her; det
+        # faktiske er knap 4 (kredit plus den fyldning pumpen slipper for).
+        first = T0 + SLOT_SECONDS
+        store = dict(stored_kwh=10.0, credit_kwh=3.0)
+        burnt = self.ledger([], shares={first: 0.0}, **store).kwh_within(24)
+        barely = self.ledger([], shares={first: 1e-6}, **store).kwh_within(24)
+
+        self.assertLess(abs(burnt - barely), self.AFTER[0] / 4.0)
+
 
 class StoreFromPlantTest(unittest.TestCase):
     """Lageret som cyklussen giver prognosen: anlæggets egne grænser."""

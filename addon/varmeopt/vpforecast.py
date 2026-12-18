@@ -296,6 +296,24 @@ def build(inputs: Inputs) -> Forecast:
 
     Er lageret målt, flyttes strømmen derhen hvor pumpen faktisk kører - se
     ``_Ledger``.
+
+    **Andelen og lageret.** Med lageret er andelen ikke bare en faktor på
+    halvtimens strøm: en halvtime på pillefyr kan brænde og fylde tank A, og
+    så står pumpen stille i timevis bagefter. Indtil 18. december tog
+    regnskabet hele halvtimen som pillefyr så snart andelen var under en
+    halv, og den 13. december sprang døgnsummen derfor 11 <-> 26 kWh fra
+    halvtime til halvtime, når varmeprisen gled et par øre over 0,78. Nu
+    regner lagerregnskabet varmepumpe i hver halvtime den har andel i, og
+    halvtimens strøm er andelens vægtning af det og af pillefyrets strøm -
+    som kun er standby (eller blokkens ladning): varmepumpen kører ikke på
+    pillefyr. Med andel 0 eller 1 er det det samme som før.
+
+    Springet er ikke helt væk, det er flyttet ud til andel 0: en halvtime på
+    ren pillefyr kan brænde og nulstille lageret, en halvtime med den
+    mindste andel regnes som varmepumpe og gør det ikke. Den halvtime vejer
+    næsten intet selv, men lageret bagefter er et andet. Det koster højst
+    omkring det én brænding lægger i lageret ÷ COP - genkørt på logbogens
+    dage op til 5 kWh i døgnet - mod 9-15 kWh ved andel 0,5 før.
     """
     base = math.floor(inputs.now / SLOT_SECONDS) * SLOT_SECONDS
     elapsed = (inputs.now - base) / SLOT_SECONDS
@@ -309,15 +327,20 @@ def build(inputs: Inputs) -> Forecast:
         share = 1.0 if source == VP else 0.0
         if inputs.acting and inputs.shares and index > 0:
             share = inputs.shares.get(at, share)
+        share = min(1.0, max(0.0, share))
         fraction = max(0.0, 1.0 - elapsed) if index == 0 else 1.0
         if ledger is not None:
-            kwh = ledger.step(inputs, at, minutes, share, fraction)
+            kwh = ledger.step(inputs, at, minutes, 1.0 if share > 0 else 0.0, fraction)
+            if share < 1.0:
+                pellet = _slot_kwh(inputs, at, minutes, 0.0) * fraction
+                kwh = share * kwh + (1.0 - share) * pellet
         else:
             kwh = _slot_kwh(inputs, at, minutes, share) * fraction
         if index == 0 and _finite(inputs.hp_power_kw):
             measured = max(inputs.hp_power_kw, STANDBY_KW) * SLOT_MINUTES / 60 * fraction
             # Kun på varmepumpe: på pillefyr dækker fyret huset, og lageret
-            # efter en brænding står allerede i ``boiler_after``.
+            # efter en brænding står allerede i ``boiler_after``. Nu-halvtimen
+            # har andel 0 eller 1, så ``kwh`` er regnskabets eget tal.
             if ledger is not None and share >= 0.5:
                 ledger.observe(inputs, minutes, kwh, measured)
             kwh = measured
@@ -338,10 +361,11 @@ class _Ledger:
     sin målte ydelse indtil hele lageret står på det den fylder til. ``steady``: derefter behov ÷ COP som før -
     cyklussernes fase kan ikke forudsiges så langt frem, så de regnes jævnt.
 
-    Pillefyr-halvtimer rører ikke lageret: fyret dækker huset. At et pillefyr
-    også *fylder* lageret i en planlagt halvtime, regnes ikke med - et stræk
-    på én halvtime der dukker op eller forsvinder, ville flytte 4-5 kWh og
-    stramme rundgangen med Predbat.
+    Pillefyr-halvtimer (``_pellet``) tømmer også lageret, og først når det
+    løber tør, brænder fyret og står lageret på ``boiler_after``. Uden
+    ``boiler_after`` er en pillefyrhalvtime kun standby og rører ikke lageret.
+    ``build`` lader regnskabet regne varmepumpe i hver halvtime med andel
+    over 0 og blander strømmen med pillefyrets standby efter andelen.
     """
 
     level: float
